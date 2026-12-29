@@ -58,7 +58,16 @@ function waitForHealth(port, attempts = 30) {
 }
 
 function openDesktopWindow(url) {
+  if (process.platform === 'darwin') {
+    spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+    return;
+  }
   if (process.platform !== 'win32') {
+    try {
+      spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+    } catch {
+      // Headless environment
+    }
     console.log(`Smart Media Archive Manager ready at ${url}`);
     return;
   }

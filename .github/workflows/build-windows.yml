@@ -1,4 +1,4 @@
-name: Build Windows Setup, EXE & Portable
+name: Build & Publish Releases
 
 on:
   push:
@@ -7,9 +7,21 @@ on:
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag (e.g. v1.1.0)"
+        required: false
+        default: "v1.1.0"
+      prerelease:
+        description: "Mark as pre-release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
 
 jobs:
-  build-windows:
+  build-and-release:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -32,24 +44,49 @@ jobs:
       - name: Install Inno Setup
         run: choco install innosetup -y
 
-      - name: Build Standalone EXE, Portable ZIP & Windows Setup
+      - name: Build Windows Setup, Standalone EXE & Portable ZIP
         shell: pwsh
         run: ./packaging/build_windows.ps1
 
-      - name: Upload Windows Artifacts
+      - name: Build Universal Cross-Platform Bundle (tar.gz)
+        run: npm run build:release
+
+      - name: Determine Release Tag
+        id: release_meta
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}" -like "refs/tags/*") {
+            $tag = "${{ github.ref_name }}"
+          } elseif ("${{ github.event.inputs.tag_name }}") {
+            $tag = "${{ github.event.inputs.tag_name }}"
+          } else {
+            $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+            $tag = "v$($pkg.version)"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Target Release Tag: $tag"
+
+      - name: Upload Release Artifacts (Workflow Run)
         uses: actions/upload-artifact@v4
         with:
-          name: SmartMediaArchiveManager-Windows-Builds
+          name: SmartMediaArchiveManager-${{ steps.release_meta.outputs.tag }}
           path: |
             release/SmartMediaArchiveManager-Setup.exe
             release/SmartMediaArchiveManager.exe
             release/SmartMediaArchiveManager-Portable-win64.zip
+            release/SmartMediaArchiveManager-Universal-Node-*.tar.gz
 
-      - name: Publish GitHub Release on Tag
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: Smart Media Archive Manager ${{ steps.release_meta.outputs.tag }}
+          body_path: .github/RELEASE_NOTES.md
+          generate_release_notes: true
+          prerelease: ${{ github.event.inputs.prerelease == 'true' }}
           files: |
             release/SmartMediaArchiveManager-Setup.exe
             release/SmartMediaArchiveManager.exe
             release/SmartMediaArchiveManager-Portable-win64.zip
+            release/SmartMediaArchiveManager-Universal-Node-*.tar.gz

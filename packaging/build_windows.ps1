@@ -1,10 +1,12 @@
-# Smart Media Archive Manager — Windows Build Script (EXE + Portable + Setup Installer)
+# Smart Media Archive Manager — Windows Build Script (True Standalone EXE + Portable ZIP + Multilingual Setup)
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
-Write-Host "==> 1/5 Running unit tests & bundling Node server..." -ForegroundColor Cyan
+$Version = "1.1.0"
+
+Write-Host "==> 1/6 Bundling Node server..." -ForegroundColor Cyan
 npm run build:bundle
 
 $ReleaseDir = Join-Path $Root "release"
@@ -13,10 +15,53 @@ $StandaloneDir = Join-Path $ReleaseDir "standalone-stage"
 
 if (Test-Path $PortableDir) { Remove-Item -Recurse -Force $PortableDir }
 if (Test-Path $StandaloneDir) { Remove-Item -Recurse -Force $StandaloneDir }
+New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 New-Item -ItemType Directory -Force -Path $PortableDir | Out-Null
 New-Item -ItemType Directory -Force -Path $StandaloneDir | Out-Null
 
-Write-Host "==> 2/5 Assembling Portable Edition..." -ForegroundColor Cyan
+# Optional conversion of app PNG icon into 256x256 PNG-in-ICO for EXE & Installer
+$SourcePng = Join-Path $Root "public\assets\aistudio\icon_5afc355e.png"
+$IconPath = Join-Path $Root "installer\app.ico"
+$HasIcon = $false
+if (Test-Path $SourcePng) {
+  try {
+    Add-Type -AssemblyName System.Drawing
+    $img = [System.Drawing.Image]::FromFile($SourcePng)
+    $bmp = New-Object System.Drawing.Bitmap(256, 256)
+    $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+    $gfx.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $gfx.DrawImage($img, 0, 0, 256, 256)
+    $pngStream = New-Object System.IO.MemoryStream
+    $bmp.Save($pngStream, [System.Drawing.Imaging.ImageFormat]::Png)
+    $pngBytes = $pngStream.ToArray()
+
+    $fs = [System.IO.File]::Create($IconPath)
+    $bw = New-Object System.IO.BinaryWriter($fs)
+    $bw.Write([uint16]0)        # Reserved
+    $bw.Write([uint16]1)        # Type: ICO
+    $bw.Write([uint16]1)        # Count: 1 image
+    $bw.Write([byte]0)          # Width (0 = 256px)
+    $bw.Write([byte]0)          # Height (0 = 256px)
+    $bw.Write([byte]0)          # Color count
+    $bw.Write([byte]0)          # Reserved
+    $bw.Write([uint16]1)        # Planes
+    $bw.Write([uint16]32)       # Bit count
+    $bw.Write([uint32]$pngBytes.Length)
+    $bw.Write([uint32]22)       # Offset to image data (6 + 16)
+    $bw.Write($pngBytes)
+    $bw.Close()
+    $fs.Close()
+    $pngStream.Dispose()
+    $gfx.Dispose()
+    $bmp.Dispose()
+    $img.Dispose()
+    if (Test-Path $IconPath) { $HasIcon = $true }
+  } catch {
+    Write-Warning "Icon conversion skipped: $_"
+  }
+}
+
+Write-Host "==> 2/6 Assembling Portable Edition..." -ForegroundColor Cyan
 $NodeExe = (Get-Command node).Source
 Copy-Item $NodeExe (Join-Path $PortableDir "node.exe")
 Copy-Item (Join-Path $Root "dist\server.cjs") (Join-Path $PortableDir "server.cjs")
@@ -24,9 +69,10 @@ Copy-Item (Join-Path $Root "packaging\desktop_launcher.cjs") (Join-Path $Portabl
 Copy-Item -Recurse (Join-Path $Root "browser_ui") (Join-Path $PortableDir "browser_ui")
 New-Item -ItemType Directory -Force -Path (Join-Path $PortableDir "public") | Out-Null
 Copy-Item -Recurse (Join-Path $Root "public\assets") (Join-Path $PortableDir "public\assets")
-Copy-Item (Join-Path $Root "LICENSE") (Join-Path $PortableDir "LICENSE")
-Copy-Item (Join-Path $Root "README.md") (Join-Path $PortableDir "README.md")
-Copy-Item (Join-Path $Root "GUIDE_FA.md") (Join-Path $PortableDir "GUIDE_FA.md")
+foreach ($doc in @("LICENSE", "README.md", "GUIDE_FA.md", "CHANGELOG.md")) {
+  $docPath = Join-Path $Root $doc
+  if (Test-Path $docPath) { Copy-Item $docPath (Join-Path $PortableDir $doc) }
+}
 
 @"
 @echo off
@@ -44,15 +90,21 @@ set SMAM_ROOT=%~dp0
 "%~dp0node.exe" "%~dp0desktop_launcher.cjs" --browser
 "@ | Out-File -Encoding ascii (Join-Path $PortableDir "Start-Browser.bat")
 
-# Create a lightweight native Windows EXE wrapper inside Portable & Release via C# (.NET Framework csc.exe)
-Write-Host "==> 3/5 Building Standalone Windows EXE..." -ForegroundColor Cyan
+Write-Host "==> 3/6 Building Portable Stub Launcher EXE..." -ForegroundColor Cyan
 $Csc = Get-ChildItem "C:\Windows\Microsoft.NET\Framework64\v4*\csc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($Csc) {
-  $CsSource = @"
+if (-not $Csc) {
+  $Csc = Get-ChildItem "C:\Windows\Microsoft.NET\Framework\v4*\csc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+}
+if (-not $Csc) {
+  throw "Could not locate .NET Framework csc.exe required to build Windows .exe binaries."
+}
+
+$CsSource = @"
 using System;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.Reflection;
 
 class Program {
   static void Main(string[] args) {
@@ -60,47 +112,98 @@ class Program {
     string localNode = Path.Combine(exeDir, "node.exe");
     string localLauncher = Path.Combine(exeDir, "desktop_launcher.cjs");
     string rootDir = exeDir;
+
     if (!File.Exists(localNode)) {
-      string cacheDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SmartMediaArchiveManager", "runtime-1.1.0");
-      string payloadZip = Path.Combine(exeDir, "SmartMediaArchiveManager-Portable-win64.zip");
-      if (File.Exists(payloadZip) && !File.Exists(Path.Combine(cacheDir, "node.exe"))) {
-        Directory.CreateDirectory(cacheDir);
-        ZipFile.ExtractToDirectory(payloadZip, cacheDir);
+      string cacheDir = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "SmartMediaArchiveManager",
+        "runtime-$Version"
+      );
+      string cachedNode = Path.Combine(cacheDir, "node.exe");
+
+      if (!File.Exists(cachedNode)) {
+        string tempZip = Path.Combine(Path.GetTempPath(), "smam-runtime-" + Guid.NewGuid().ToString("N") + ".zip");
+        bool extracted = false;
+
+        try {
+          using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("SmartMediaArchiveManager.payload.zip")) {
+            if (resStream != null) {
+              using (FileStream fs = File.Create(tempZip)) {
+                resStream.CopyTo(fs);
+              }
+              if (Directory.Exists(cacheDir)) Directory.Delete(cacheDir, true);
+              Directory.CreateDirectory(cacheDir);
+              ZipFile.ExtractToDirectory(tempZip, cacheDir);
+              extracted = File.Exists(cachedNode);
+            }
+          }
+        } finally {
+          if (File.Exists(tempZip)) File.Delete(tempZip);
+        }
+
+        if (!extracted) {
+          string externalZip = Path.Combine(exeDir, "SmartMediaArchiveManager-Portable-win64.zip");
+          if (File.Exists(externalZip)) {
+            if (Directory.Exists(cacheDir)) Directory.Delete(cacheDir, true);
+            Directory.CreateDirectory(cacheDir);
+            ZipFile.ExtractToDirectory(externalZip, cacheDir);
+          }
+        }
       }
-      if (File.Exists(Path.Combine(cacheDir, "node.exe"))) {
+
+      if (File.Exists(cachedNode)) {
         rootDir = cacheDir;
-        localNode = Path.Combine(cacheDir, "node.exe");
+        localNode = cachedNode;
         localLauncher = Path.Combine(cacheDir, "desktop_launcher.cjs");
       } else {
         localNode = "node";
         localLauncher = Path.Combine(exeDir, "desktop_launcher.cjs");
       }
     }
+
     var psi = new ProcessStartInfo {
       FileName = localNode,
       Arguments = "\"" + localLauncher + "\"" + (args.Length > 0 ? " " + string.Join(" ", args) : ""),
       WorkingDirectory = rootDir,
-      UseShellExecute = false
+      UseShellExecute = false,
+      CreateNoWindow = true
     };
     psi.EnvironmentVariables["SMAM_ROOT"] = rootDir;
     Process.Start(psi);
   }
 }
 "@
-  $CsPath = Join-Path $StandaloneDir "Launcher.cs"
-  $CsSource | Out-File -Encoding utf8 $CsPath
-  & $Csc.FullName /nologo /target:winexe /r:System.IO.Compression.FileSystem.dll /out:(Join-Path $PortableDir "SmartMediaArchiveManager.exe") $CsPath
-  Copy-Item (Join-Path $PortableDir "SmartMediaArchiveManager.exe") (Join-Path $ReleaseDir "SmartMediaArchiveManager.exe")
-} else {
-  Write-Warning "csc.exe not found; skipping native .exe launcher stub."
+
+$CsPath = Join-Path $StandaloneDir "Launcher.cs"
+$CsSource | Out-File -Encoding utf8 $CsPath
+
+$IconArg = @()
+if ($HasIcon) { $IconArg = @("/win32icon:$IconPath") }
+
+# Build light launcher inside Portable directory (no embedded payload zip needed because files live beside it)
+$PortableExe = Join-Path $PortableDir "SmartMediaArchiveManager.exe"
+& $Csc.FullName /nologo /target:winexe /r:System.IO.Compression.FileSystem.dll @IconArg /out:$PortableExe $CsPath
+if (-not (Test-Path $PortableExe)) {
+  throw "Failed to compile Portable launcher EXE."
 }
 
-Write-Host "==> 4/5 Creating Portable ZIP archive..." -ForegroundColor Cyan
+Write-Host "==> 4/6 Creating Portable ZIP archive..." -ForegroundColor Cyan
 $PortableZip = Join-Path $ReleaseDir "SmartMediaArchiveManager-Portable-win64.zip"
 if (Test-Path $PortableZip) { Remove-Item -Force $PortableZip }
 Compress-Archive -Path (Join-Path $PortableDir "*") -DestinationPath $PortableZip -CompressionLevel Optimal
+if (-not (Test-Path $PortableZip)) {
+  throw "Failed to create $PortableZip"
+}
 
-Write-Host "==> 5/5 Compiling Windows Setup Installer (Inno Setup)..." -ForegroundColor Cyan
+Write-Host "==> 5/6 Building True Standalone Single-File EXE..." -ForegroundColor Cyan
+$StandaloneExe = Join-Path $ReleaseDir "SmartMediaArchiveManager.exe"
+if (Test-Path $StandaloneExe) { Remove-Item -Force $StandaloneExe }
+& $Csc.FullName /nologo /target:winexe /r:System.IO.Compression.FileSystem.dll @IconArg /resource:"$PortableZip,SmartMediaArchiveManager.payload.zip" /out:$StandaloneExe $CsPath
+if (-not (Test-Path $StandaloneExe)) {
+  throw "Failed to compile Standalone Single-File EXE."
+}
+
+Write-Host "==> 6/6 Compiling Windows Setup Installer (Inno Setup)..." -ForegroundColor Cyan
 $Iscc = @(
   "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
   "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
@@ -108,11 +211,18 @@ $Iscc = @(
 ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 
 if ($Iscc) {
-  & $Iscc (Join-Path $Root "installer\setup.iss")
-  Write-Host "Setup Installer created inside $ReleaseDir" -ForegroundColor Green
+  $IssArgs = @()
+  if ($HasIcon) { $IssArgs += "/DAppIcon=$IconPath" }
+  $IssArgs += (Join-Path $Root "installer\setup.iss")
+  & $Iscc @IssArgs
+  $SetupExe = Join-Path $ReleaseDir "SmartMediaArchiveManager-Setup.exe"
+  if (-not (Test-Path $SetupExe)) {
+    throw "Inno Setup finished without producing $SetupExe"
+  }
+  Write-Host "Setup Installer created: $SetupExe" -ForegroundColor Green
 } else {
-  Write-Warning "Inno Setup (ISCC.exe) not found. Portable ZIP and EXE built in $ReleaseDir; install Inno Setup 6 or push to GitHub Actions to auto-build Setup.exe."
+  Write-Warning "Inno Setup (ISCC.exe) not found. Portable ZIP and Standalone EXE built in $ReleaseDir; install Inno Setup 6 or push to GitHub to auto-build Setup.exe."
 }
 
 Remove-Item -Recurse -Force $StandaloneDir -ErrorAction SilentlyContinue
-Write-Host "Done! Artifacts available in: $ReleaseDir" -ForegroundColor Green
+Write-Host "Done! Windows release artifacts ready in: $ReleaseDir" -ForegroundColor Green

@@ -1,13 +1,14 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.1.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node --experimental-strip-types server.ts",
     "build": "vite build",
     "build:bundle": "esbuild server.ts --bundle --platform=node --format=cjs --outfile=dist/server.cjs --external:vite",
+    "build:release": "node packaging/build_universal_release.mjs",
     "test": "tsx --test server/logic.test.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

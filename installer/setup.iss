@@ -19,6 +19,10 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=lowest
+#ifdef AppIcon
+SetupIconFile={#AppIcon}
+UninstallDisplayIcon={app}\{#MyAppExeName}
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
