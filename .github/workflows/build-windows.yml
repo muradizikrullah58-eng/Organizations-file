@@ -27,28 +27,35 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
-          cache: "npm"
+          node-version: "22"
 
       - name: Install dependencies
-        run: npm install
+        run: npm install --no-audit --no-fund
 
       - name: Run unit tests & type-check
         run: |
           npm test
           npm run lint
 
-      - name: Install Inno Setup
-        run: choco install innosetup -y
+      - name: Ensure Inno Setup is installed
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+          }
 
       - name: Build Windows Setup, Standalone EXE & Portable ZIP
         shell: pwsh
         run: ./packaging/build_windows.ps1
 
-      - name: Build Universal Cross-Platform Bundle (tar.gz)
+      - name: Build Universal Cross-Platform Bundle (tar.gz & Portable ZIP)
         run: npm run build:release
 
       - name: Determine Release Tag
@@ -63,7 +70,7 @@ jobs:
             $pkg = Get-Content package.json -Raw | ConvertFrom-Json
             $tag = "v$($pkg.version)"
           }
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
           Write-Host "Target Release Tag: $tag"
 
       - name: Upload Release Artifacts (Workflow Run)
@@ -73,13 +80,14 @@ jobs:
           path: |
             release/SmartMediaArchiveManager-Setup.exe
             release/SmartMediaArchiveManager.exe
-            release/SmartMediaArchiveManager-Portable-win64.zip
+            release/SmartMediaArchiveManager-Portable-*.zip
             release/SmartMediaArchiveManager-Universal-Node-*.tar.gz
 
       - name: Publish GitHub Release
         if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
+          token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: ${{ steps.release_meta.outputs.tag }}
           name: Smart Media Archive Manager ${{ steps.release_meta.outputs.tag }}
           body_path: .github/RELEASE_NOTES.md
@@ -88,5 +96,5 @@ jobs:
           files: |
             release/SmartMediaArchiveManager-Setup.exe
             release/SmartMediaArchiveManager.exe
-            release/SmartMediaArchiveManager-Portable-win64.zip
+            release/SmartMediaArchiveManager-Portable-*.zip
             release/SmartMediaArchiveManager-Universal-Node-*.tar.gz

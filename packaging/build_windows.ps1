@@ -8,6 +8,7 @@ $Version = "1.1.0"
 
 Write-Host "==> 1/6 Bundling Node server..." -ForegroundColor Cyan
 npm run build:bundle
+if ($LASTEXITCODE -ne 0) { throw "npm run build:bundle failed with exit code $LASTEXITCODE" }
 
 $ReleaseDir = Join-Path $Root "release"
 $PortableDir = Join-Path $ReleaseDir "SmartMediaArchiveManager-Portable"
@@ -182,8 +183,8 @@ if ($HasIcon) { $IconArg = @("/win32icon:$IconPath") }
 
 # Build light launcher inside Portable directory (no embedded payload zip needed because files live beside it)
 $PortableExe = Join-Path $PortableDir "SmartMediaArchiveManager.exe"
-& $Csc.FullName /nologo /target:winexe /r:System.IO.Compression.FileSystem.dll @IconArg /out:$PortableExe $CsPath
-if (-not (Test-Path $PortableExe)) {
+& $Csc.FullName /nologo /target:winexe /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll @IconArg /out:$PortableExe $CsPath
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path $PortableExe)) {
   throw "Failed to compile Portable launcher EXE."
 }
 
@@ -198,8 +199,8 @@ if (-not (Test-Path $PortableZip)) {
 Write-Host "==> 5/6 Building True Standalone Single-File EXE..." -ForegroundColor Cyan
 $StandaloneExe = Join-Path $ReleaseDir "SmartMediaArchiveManager.exe"
 if (Test-Path $StandaloneExe) { Remove-Item -Force $StandaloneExe }
-& $Csc.FullName /nologo /target:winexe /r:System.IO.Compression.FileSystem.dll @IconArg /resource:"$PortableZip,SmartMediaArchiveManager.payload.zip" /out:$StandaloneExe $CsPath
-if (-not (Test-Path $StandaloneExe)) {
+& $Csc.FullName /nologo /target:winexe /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll @IconArg /resource:"$PortableZip,SmartMediaArchiveManager.payload.zip" /out:$StandaloneExe $CsPath
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path $StandaloneExe)) {
   throw "Failed to compile Standalone Single-File EXE."
 }
 
@@ -216,8 +217,8 @@ if ($Iscc) {
   $IssArgs += (Join-Path $Root "installer\setup.iss")
   & $Iscc @IssArgs
   $SetupExe = Join-Path $ReleaseDir "SmartMediaArchiveManager-Setup.exe"
-  if (-not (Test-Path $SetupExe)) {
-    throw "Inno Setup finished without producing $SetupExe"
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $SetupExe)) {
+    throw "Inno Setup failed (exit $LASTEXITCODE) without producing $SetupExe"
   }
   Write-Host "Setup Installer created: $SetupExe" -ForegroundColor Green
 } else {
