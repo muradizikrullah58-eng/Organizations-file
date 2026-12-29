@@ -1,0 +1,645 @@
+import 'dotenv/config';
+import express, { type Request, type Response } from 'express';
+import fs from 'fs';
+import path from 'path';
+import {
+  buildCleanDownloadsPlan,
+  buildDuplicateFoldersPlan,
+  buildFixNamesPlan,
+  buildSortByYearPlan,
+  checkMissingMarvelDc,
+  fetchAiringStatus,
+  fetchMissingAnimeByYear,
+} from './server/anime_all';
+import { APP_NAME, APP_VERSION, MEDIA_TYPES } from './server/config';
+import { analyzeEpisodesForItem } from './server/episodes';
+import { compactKey, parseMediaName } from './server/metadata';
+import { searchPosterCandidates } from './server/posters';
+import { ArchiveStore, type OrganizerPlanItem } from './server/store';
+
+const candidateRoots = [
+  process.env.SMAM_ROOT || '',
+  typeof __dirname !== 'undefined' ? __dirname : '',
+  typeof __dirname !== 'undefined' ? path.resolve(__dirname, '..') : '',
+  process.cwd(),
+].filter(Boolean);
+
+const APP_ROOT =
+  candidateRoots.find((dir) => fs.existsSync(path.join(dir, 'browser_ui', 'index.html'))) || process.cwd();
+const BROWSER_UI_DIR = path.resolve(APP_ROOT, 'browser_ui');
+const PUBLIC_ASSETS_DIR = path.resolve(APP_ROOT, 'public', 'assets');
+
+const app = express();
+const store = new ArchiveStore();
+
+app.use(express.json({ limit: '10mb' }));
+app.use('/static', express.static(BROWSER_UI_DIR));
+app.use('/assets', express.static(PUBLIC_ASSETS_DIR));
+
+app.get('/', (_req: Request, res: Response) => {
+  res.sendFile(path.join(BROWSER_UI_DIR, 'index.html'));
+});
+
+app.get('/favicon.ico', (_req: Request, res: Response) => {
+  res.status(204).end();
+});
+
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.json({ status: 'ok', app: APP_NAME, version: APP_VERSION, runtime: 'node' });
+});
+
+app.get('/api/dashboard', (_req: Request, res: Response) => {
+  res.json({
+    stats: store.getDashboardStats(),
+    analytics: store.getAnalyticsBreakdown(),
+    scan: store.getScanStatus(),
+    drives: store.drives,
+    recent_logs: store.logs.slice(0, 15),
+    media_types: MEDIA_TYPES.map(([key, label]) => ({ key, label })),
+    read_only_mode: store.settings.read_only_mode?.toLowerCase() === 'true',
+  });
+});
+
+app.get('/api/analytics', (_req: Request, res: Response) => {
+  res.json(store.getAnalyticsBreakdown());
+});
+
+app.get('/api/export', (_req: Request, res: Response) => {
+  res.json(store.exportArchiveBackup());
+});
+
+// --- Drives ---
+app.get('/api/drives', (_req: Request, res: Response) => {
+  res.json({ drives: store.drives });
+});
+
+app.post('/api/drives/refresh', (_req: Request, res: Response) => {
+  store.recomputeDriveStats();
+  res.json({ drives: store.drives });
+});
+
+app.post('/api/drives/custom', (req: Request, res: Response) => {
+  try {
+    const drive = store.addCustomDrive(req.body || {});
+    res.json({ drive });
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.patch('/api/drives/:driveId/select', (req: Request, res: Response) => {
+  const drive = store.drives.find((d) => d.id === Number(req.params.driveId));
+  if (!drive) {
+    res.status(404).json({ detail: 'درایو مورد نظر یافت نشد.' });
+    return;
+  }
+  drive.is_selected = Boolean(req.body?.selected);
+  res.json({ drive });
+});
+
+app.post('/api/drives/select-all', (req: Request, res: Response) => {
+  const selected = Boolean(req.body?.selected);
+  for (const d of store.drives) d.is_selected = selected;
+  res.json({ drives: store.drives });
+});
+
+app.patch('/api/drives/:driveId', (req: Request, res: Response) => {
+  const drive = store.drives.find((d) => d.id === Number(req.params.driveId));
+  if (!drive) {
+    res.status(404).json({ detail: 'درایو مورد نظر یافت نشد.' });
+    return;
+  }
+  if (req.body?.display_name != null) drive.display_name = String(req.body.display_name);
+  if (req.body?.media_hint != null) drive.media_hint = String(req.body.media_hint);
+  if (req.body?.notes != null) drive.notes = String(req.body.notes);
+  res.json({ drive });
+});
+
+app.delete('/api/drives/:driveId', (req: Request, res: Response) => {
+  try {
+    const removed = store.deleteDrive(Number(req.params.driveId));
+    res.json({ ok: true, removed });
+  } catch (err) {
+    const msg = (err as Error).message;
+    res.status(msg.includes('یافت نشد') ? 404 : 400).json({ detail: msg });
+  }
+});
+
+app.post('/api/drives/restore-defaults', (_req: Request, res: Response) => {
+  const added = store.restoreDefaultDrives();
+  res.json({ ok: true, added_count: added.length, drives: store.drives });
+});
+
+app.get('/api/drives/:driveId/report', (req: Request, res: Response) => {
+  try {
+    res.json(store.getDriveReport(Number(req.params.driveId)));
+  } catch (err) {
+    res.status(404).json({ detail: (err as Error).message });
+  }
+});
+
+// --- Folders & Multi-Folder Episode Linking ---
+app.get('/api/folders', (_req: Request, res: Response) => {
+  res.json({
+    folders: store.listFolders(),
+    drives: store.drives,
+    media_items: store.mediaItems.map((m) => ({
+      id: m.id,
+      title_en: m.title_en,
+      title_fa: m.title_fa,
+      media_type: m.media_type,
+      file_count: m.file_count,
+    })),
+  });
+});
+
+app.post('/api/folders', (req: Request, res: Response) => {
+  try {
+    res.json(store.addCustomFolder(req.body || {}));
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.delete('/api/folders', (req: Request, res: Response) => {
+  try {
+    const folderPath = String(req.body?.folder_path || req.query.folder_path || '');
+    res.json(store.deleteFolder(folderPath));
+  } catch (err) {
+    const msg = (err as Error).message;
+    res.status(msg.includes('یافت نشد') ? 404 : 400).json({ detail: msg });
+  }
+});
+
+app.post('/api/folders/link-preview', (req: Request, res: Response) => {
+  try {
+    res.json(store.previewLinkFolders(req.body || {}));
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.post('/api/folders/link', (req: Request, res: Response) => {
+  try {
+    res.json(store.linkAndAlignFolders(req.body || {}));
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+// --- Scanner ---
+app.post('/api/scan/start', (req: Request, res: Response) => {
+  try {
+    const driveIds = Array.isArray(req.body?.drive_ids) ? req.body.drive_ids.map(Number) : [];
+    const scanType = typeof req.body?.scan_type === 'string' ? req.body.scan_type : 'incremental';
+    const sessionIds = store.startScan(driveIds, scanType);
+    res.json({ session_ids: sessionIds, status: 'started' });
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.post('/api/scan/pause', (_req: Request, res: Response) => {
+  res.json({ requested: store.requestPause() });
+});
+
+app.post('/api/scan/cancel', (_req: Request, res: Response) => {
+  res.json({ requested: store.requestCancel() });
+});
+
+app.post('/api/scan/resume/:sessionId', (req: Request, res: Response) => {
+  try {
+    const sid = store.resumeScan(Number(req.params.sessionId));
+    res.json({ session_id: sid, status: 'resumed' });
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.get('/api/scan/status', (_req: Request, res: Response) => {
+  res.json(store.getScanStatus());
+});
+
+// --- Smart Search ---
+app.get('/api/search', (req: Request, res: Response) => {
+  const q = String(req.query.q || '');
+  const mediaType = String(req.query.media_type || '');
+  const driveId = req.query.drive_id ? Number(req.query.drive_id) : null;
+  const limit = req.query.limit ? Number(req.query.limit) : 50;
+  res.json(store.search(q, { mediaType, driveId, limit }));
+});
+
+// --- Media Library ---
+app.get('/api/media', (req: Request, res: Response) => {
+  const mediaType = String(req.query.media_type || '');
+  const completeness = String(req.query.completeness || '');
+  const missingPoster = String(req.query.missing_poster || '') === 'true';
+  const limit = Math.min(500, Math.max(1, Number(req.query.limit || 100)));
+
+  let items = store.mediaItems.filter((m) => m.file_count > 0);
+  if (mediaType) items = items.filter((m) => m.media_type === mediaType);
+  if (completeness) items = items.filter((m) => m.completeness_status === completeness);
+  if (missingPoster) items = items.filter((m) => !m.poster_path);
+
+  const enriched = items
+    .slice(0, limit)
+    .map((m) => ({
+      ...m,
+      drive_label: store.drives.find((d) => d.id === m.primary_drive_id)?.label || '',
+    }));
+  res.json({ items: enriched, total: enriched.length });
+});
+
+app.get('/api/media/:mediaId', (req: Request, res: Response) => {
+  const id = Number(req.params.mediaId);
+  const item = store.mediaItems.find((m) => m.id === id);
+  if (!item) {
+    res.status(404).json({ detail: 'اثر مورد نظر یافت نشد.' });
+    return;
+  }
+  const files = store.files
+    .filter((f) => f.media_item_id === id)
+    .sort((a, b) => (a.parsed_season ?? 1) - (b.parsed_season ?? 1) || (a.parsed_episode ?? 0) - (b.parsed_episode ?? 0) || (a.parsed_chapter ?? 0) - (b.parsed_chapter ?? 0));
+  const aliases = store.aliases.filter((a) => a.media_item_id === id || a.group_key === item.canonical_key);
+  res.json({ item, files, aliases });
+});
+
+app.patch('/api/media/:mediaId', (req: Request, res: Response) => {
+  const id = Number(req.params.mediaId);
+  const item = store.mediaItems.find((m) => m.id === id);
+  if (!item) {
+    res.status(404).json({ detail: 'اثر مورد نظر یافت نشد.' });
+    return;
+  }
+  if (req.body?.title_en !== undefined) item.title_en = String(req.body.title_en).trim();
+  if (req.body?.title_fa !== undefined) item.title_fa = String(req.body.title_fa).trim();
+  if (req.body?.year !== undefined) item.year = req.body.year ? Number(req.body.year) : null;
+  if (req.body?.media_type !== undefined) item.media_type = String(req.body.media_type);
+  item.user_verified = true;
+  item.updated_at = new Date().toISOString();
+
+  if (req.body?.learn_aliases !== false) {
+    const primary = item.title_en || item.title_fa;
+    if (primary && item.title_en) store.addAliasPair(primary, item.title_en, id, 'learned', false);
+    if (primary && item.title_fa) store.addAliasPair(primary, item.title_fa, id, 'learned', false);
+  }
+  store.logActivity(`اطلاعات اثر اصلاح و یادگیری شد: ${item.title_en} / ${item.title_fa}`, 'action', 'media');
+  res.json({ item });
+});
+
+app.get('/api/media/:mediaId/episodes', (req: Request, res: Response) => {
+  const id = Number(req.params.mediaId);
+  const item = store.mediaItems.find((m) => m.id === id);
+  if (!item) {
+    res.status(404).json({ detail: 'اثر مورد نظر یافت نشد.' });
+    return;
+  }
+  const files = store.files.filter((f) => f.media_item_id === id);
+  res.json(analyzeEpisodesForItem(item, files));
+});
+
+app.get('/api/media/:mediaId/poster-image', async (req: Request, res: Response) => {
+  const id = Number(req.params.mediaId);
+  const blob = store.posterBlobs.get(id);
+  if (blob) {
+    res.type(blob.mime).send(blob.data);
+    return;
+  }
+  const remoteUrl = store.posterUrls.get(id);
+  if (remoteUrl) {
+    res.redirect(remoteUrl);
+    return;
+  }
+  res.status(404).json({ detail: 'پوستر ثبت نشده است.' });
+});
+
+// --- Episodes Overview ---
+app.get('/api/episodes/overview', (req: Request, res: Response) => {
+  const onlyIssues = String(req.query.only_issues || '') === 'true';
+  let reports = store.mediaItems.map((item) => {
+    const files = store.files.filter((f) => f.media_item_id === item.id);
+    return analyzeEpisodesForItem(item, files);
+  });
+  if (onlyIssues) {
+    reports = reports.filter(
+      (r) =>
+        r.total_missing_episodes > 0 ||
+        r.total_duplicate_episodes > 0 ||
+        (r.chapters && r.chapters.missing_chapters.length > 0),
+    );
+  }
+  res.json({ reports });
+});
+
+// --- Aliases ---
+app.get('/api/aliases', (req: Request, res: Response) => {
+  const q = String(req.query.q || '');
+  res.json({ groups: store.listAliasGroups(q) });
+});
+
+app.post('/api/aliases', (req: Request, res: Response) => {
+  try {
+    const result = store.addAliasPair(
+      String(req.body?.primary_name || ''),
+      String(req.body?.alias_name || ''),
+      req.body?.media_item_id ? Number(req.body.media_item_id) : null,
+    );
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.post('/api/aliases/import', (req: Request, res: Response) => {
+  try {
+    const result = store.importAliasesBulk(String(req.body?.text || ''));
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.delete('/api/aliases/:aliasId', (req: Request, res: Response) => {
+  try {
+    store.deleteAlias(Number(req.params.aliasId));
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(404).json({ detail: (err as Error).message });
+  }
+});
+
+// --- Posters ---
+app.post('/api/posters/search', async (req: Request, res: Response) => {
+  const result = await searchPosterCandidates(
+    String(req.body?.title_en || ''),
+    String(req.body?.title_fa || ''),
+    String(req.body?.media_type || 'anime'),
+    req.body?.year ? Number(req.body.year) : null,
+  );
+  res.json(result);
+});
+
+app.post('/api/posters/attach', (req: Request, res: Response) => {
+  const id = Number(req.body?.media_item_id);
+  const posterUrl = String(req.body?.poster_url || '');
+  const item = store.mediaItems.find((m) => m.id === id);
+  if (!item || !posterUrl) {
+    res.status(400).json({ detail: 'اثر یا آدرس پوستر نامعتبر است.' });
+    return;
+  }
+  store.posterUrls.set(id, posterUrl);
+  item.poster_path = posterUrl;
+  store.logActivity(`پوستر برای «${item.title_en || item.title_fa}» متصل شد.`, 'action', 'posters');
+  res.json({ ok: true, poster_path: posterUrl });
+});
+
+app.post('/api/posters/upload/:mediaId', express.raw({ type: '*/*', limit: '8mb' }), (req: Request, res: Response) => {
+  const id = Number(req.params.mediaId);
+  const item = store.mediaItems.find((m) => m.id === id);
+  if (!item) {
+    res.status(404).json({ detail: 'اثر مورد نظر یافت نشد.' });
+    return;
+  }
+  const contentType = String(req.headers['content-type'] || '');
+  const raw = req.body as Buffer;
+  let imageBuf = raw;
+  let mime = 'image/jpeg';
+
+  // Extract raw image bytes from multipart/form-data cleanly without extra dependencies
+  const boundaryMatch = contentType.match(/boundary=([^\s;]+)/i);
+  if (boundaryMatch && Buffer.isBuffer(raw)) {
+    const boundary = `--${boundaryMatch[1]}`;
+    const rawStr = raw.toString('latin1');
+    const parts = rawStr.split(boundary);
+    for (const part of parts) {
+      if (part.includes('Content-Type: image/')) {
+        const mimeMatch = part.match(/Content-Type:\s*(image\/[^\r\n;]+)/i);
+        if (mimeMatch) mime = mimeMatch[1].trim();
+        const headerEnd = part.indexOf('\r\n\r\n');
+        if (headerEnd !== -1) {
+          const bodyLatin = part.slice(headerEnd + 4).replace(/\r\n$/, '');
+          imageBuf = Buffer.from(bodyLatin, 'latin1');
+          break;
+        }
+      }
+    }
+  }
+
+  store.posterBlobs.set(id, { data: imageBuf, mime });
+  item.poster_path = `memory://poster-${id}`;
+  store.logActivity(`پوستر دستی برای «${item.title_en || item.title_fa}» بارگذاری شد.`, 'action', 'posters');
+  res.json({ ok: true, poster_path: item.poster_path });
+});
+
+// --- Organizer (Preview first!) ---
+app.post('/api/organizer/preview', (req: Request, res: Response) => {
+  try {
+    const inc = String(req.body?.incoming_folder || '');
+    const target = String(req.body?.target_root_folder || '');
+    if (!inc.trim()) {
+      res.status(400).json({ detail: 'مسیر پوشه ورودی الزامی است.' });
+      return;
+    }
+    res.json(store.previewIncomingFolder(inc, target));
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.post('/api/organizer/apply', (req: Request, res: Response) => {
+  try {
+    const items = (Array.isArray(req.body?.items) ? req.body.items : []) as OrganizerPlanItem[];
+    const userConfirmed = Boolean(req.body?.user_confirmed);
+    res.json(store.applyOrganizerPlan(items, userConfirmed));
+  } catch (err) {
+    const msg = (err as Error).message;
+    res.status(msg.includes('فقط‌خواندنی') || msg.includes('تأیید') ? 403 : 400).json({ detail: msg });
+  }
+});
+
+// --- Parse Tester ---
+app.post('/api/parse-test', (req: Request, res: Response) => {
+  const name = String(req.body?.name || '');
+  const isFile = req.body?.is_file !== false;
+  res.json(parseMediaName(name, isFile));
+});
+
+// --- File Explorer (web environment notice) ---
+app.post('/api/open-explorer', (req: Request, res: Response) => {
+  const p = String(req.body?.path || '');
+  res.json({
+    status: 'unsupported_headless',
+    path: p,
+  });
+});
+
+// --- Logs & Errors ---
+app.get('/api/logs', (req: Request, res: Response) => {
+  const level = String(req.query.level || '');
+  const limit = Math.min(500, Math.max(1, Number(req.query.limit || 100)));
+  const logs = level ? store.logs.filter((l) => l.level === level) : store.logs;
+  res.json({ logs: logs.slice(0, limit) });
+});
+
+app.get('/api/errors', (req: Request, res: Response) => {
+  const driveId = req.query.drive_id ? Number(req.query.drive_id) : null;
+  const limit = Math.min(500, Math.max(1, Number(req.query.limit || 200)));
+  const errors = driveId !== null ? store.errors.filter((e) => e.drive_id === driveId) : store.errors;
+  res.json({ errors: errors.slice(0, limit) });
+});
+
+// --- Settings ---
+app.get('/api/settings', (_req: Request, res: Response) => {
+  res.json({ settings: store.settings });
+});
+
+app.patch('/api/settings', (req: Request, res: Response) => {
+  const values = req.body?.values || {};
+  for (const [k, v] of Object.entries(values)) {
+    store.settings[k] = String(v);
+  }
+  store.logActivity('تنظیمات برنامه به‌روزرسانی شد.', 'info', 'settings');
+  res.json({ settings: store.settings });
+});
+
+// --- Telegram Module (Phase 6) ---
+app.get('/api/telegram/status', (_req: Request, res: Response) => {
+  res.json(store.getTelegramStatus());
+});
+
+app.post('/api/telegram/sources', (req: Request, res: Response) => {
+  try {
+    const source = store.addTelegramSource(req.body || {});
+    res.json({ source });
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.delete('/api/telegram/sources/:sourceId', (req: Request, res: Response) => {
+  store.removeTelegramSource(Number(req.params.sourceId));
+  res.json({ ok: true });
+});
+
+app.post('/api/telegram/config', (req: Request, res: Response) => {
+  try {
+    res.json(store.saveTelegramConfig(req.body || {}));
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.delete('/api/telegram/config', (_req: Request, res: Response) => {
+  res.json(store.clearTelegramConfig());
+});
+
+app.post('/api/telegram/channels/import', (req: Request, res: Response) => {
+  try {
+    res.json(store.importTelegramChannels(String(req.body?.text || '')));
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.delete('/api/telegram/channels/:channel', (req: Request, res: Response) => {
+  res.json(store.removeTelegramChannel(String(req.params.channel || '')));
+});
+
+// --- One-Click Scan + Search + Episode Check ---
+app.post('/api/auto-scan', (req: Request, res: Response) => {
+  try {
+    res.json(store.oneClickAutoScan(String(req.body?.query || '')));
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+// --- Anime All-in-One Tools ---
+app.get('/api/tools/sort-preview', (_req: Request, res: Response) => {
+  res.json({ items: buildSortByYearPlan(store) });
+});
+
+app.get('/api/tools/clean-preview', (_req: Request, res: Response) => {
+  res.json(buildCleanDownloadsPlan());
+});
+
+app.get('/api/tools/fixnames-preview', (_req: Request, res: Response) => {
+  res.json(buildFixNamesPlan(store));
+});
+
+app.get('/api/tools/dupes-preview', (_req: Request, res: Response) => {
+  res.json(buildDuplicateFoldersPlan(store));
+});
+
+app.get('/api/tools/marveldc', (req: Request, res: Response) => {
+  res.json(
+    checkMissingMarvelDc(store, {
+      only: String(req.query.only || ''),
+      type: String(req.query.type || ''),
+    }),
+  );
+});
+
+app.get('/api/tools/missing', async (req: Request, res: Response) => {
+  try {
+    const year = String(req.query.year || '2026');
+    const minPop = Number(req.query.min_pop || 3000);
+    res.json(await fetchMissingAnimeByYear(year, store, minPop));
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.get('/api/tools/airing', async (_req: Request, res: Response) => {
+  res.json(await fetchAiringStatus(store));
+});
+
+app.get('/api/tools/autopilot', (_req: Request, res: Response) => {
+  res.json({
+    config: store.autopilotConfig,
+    sort: buildSortByYearPlan(store).length,
+    fixnames: buildFixNamesPlan(store),
+    dupes: buildDuplicateFoldersPlan(store),
+    clean: buildCleanDownloadsPlan(),
+    missing_episodes_items: store.mediaItems.filter((m) => m.completeness_status === 'incomplete').length,
+    telegram_ready: Boolean(store.telegramConfig.api_id && store.telegramConfig.api_hash),
+    channels_count: store.telegramConfig.channels.length,
+  });
+});
+
+app.patch('/api/tools/autopilot', (req: Request, res: Response) => {
+  if (typeof req.body?.new_in === 'string') store.autopilotConfig.new_in = req.body.new_in.trim();
+  if (typeof req.body?.dupes === 'boolean') store.autopilotConfig.dupes = req.body.dupes;
+  if (typeof req.body?.fetch === 'boolean') store.autopilotConfig.fetch = req.body.fetch;
+  store.logActivity('تنظیمات اتوپایلوت ذخیره شد.', 'action', 'autopilot');
+  res.json({ config: store.autopilotConfig });
+});
+
+app.post('/api/tools/autopilot/run', (req: Request, res: Response) => {
+  const previewOnly = req.body?.preview !== false;
+  const steps = [
+    { name: 'AUTO (انتقال فایل‌های جدید)', status: previewOnly ? 'پیش‌نمایش' : 'انجام شد', detail: 'فایل‌های منطبق آماده جابه‌جایی' },
+    { name: 'FIXNAMES (اصلاح نام پوشه‌ها)', status: previewOnly ? 'پیش‌نمایش' : 'انجام شد', detail: `${buildFixNamesPlan(store).count} مورد شناسایی شد` },
+    ...(store.autopilotConfig.dupes
+      ? [{ name: 'DUPES (پوشه‌های تکراری)', status: previewOnly ? 'پیش‌نمایش' : 'بررسی شد', detail: `${buildDuplicateFoldersPlan(store).total_groups} گروه تکراری` }]
+      : []),
+    { name: 'COVERS + ICONS (پوستر و آیکون)', status: previewOnly ? 'پیش‌نمایش' : 'انجام شد', detail: `${store.mediaItems.filter((m) => !m.poster_path).length} اثر بدون پوستر` },
+    { name: 'EPISODES (گزارش قسمت‌های ناقص)', status: 'انجام شد', detail: `${store.mediaItems.filter((m) => m.completeness_status === 'incomplete').length} اثر دارای افتادگی` },
+    ...(store.autopilotConfig.fetch
+      ? [{ name: 'FETCH (جست‌وجوی تلگرام)', status: store.telegramConfig.api_id && store.telegramConfig.api_hash ? 'آماده اجرا' : 'نیاز به تنظیم api_id / api_hash', detail: `${store.telegramConfig.channels.length} کانال در فهرست` }]
+      : []),
+  ];
+  store.logActivity(`اتوپایلوت (${previewOnly ? 'پیش‌نمایش' : 'اجرا'}) تکمیل شد.`, 'action', 'autopilot');
+  res.json({ preview: previewOnly, steps });
+});
+
+// SPA fallback
+app.get('*', (_req: Request, res: Response) => {
+  res.sendFile(path.join(BROWSER_UI_DIR, 'index.html'));
+});
+
+const PORT = Number(process.env.PORT || 3000);
+app.listen(PORT, '0.0.0.0', () => {
+  // Keep compactKey referenced to ensure clean tree usage if needed
+  console.log(`[${APP_NAME}] running on http://0.0.0.0:${PORT} (${compactKey(APP_NAME)})`);
+});

@@ -1,0 +1,6 @@
+{
+  "name": "Smart Media Archive Manager",
+  "description": "مدیریت هوشمند آرشیو رسانه‌ای — جست‌وجوی چنداسمی فارسی/انگلیسی، اسکن افزایشی و مرتب‌سازی ایمن",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

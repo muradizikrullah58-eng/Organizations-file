@@ -1,0 +1,969 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl" data-theme="dark" data-palette="amber">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>مدیریت هوشمند آرشیو رسانه‌ای | Smart Media Archive Manager</title>
+  <meta name="description" content="نرم‌افزار مدیریت، جست‌وجوی هوشمند چنداسمی، اسکن افزایشی و مرتب‌سازی ایمن آرشیو رسانه‌ای">
+  <link rel="icon" type="image/png" href="/assets/aistudio/icon_5afc355e.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/css/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark">
+          <img src="/assets/aistudio/icon_5afc355e.png" alt="Smart Media Archive Manager" class="brand-icon-img">
+        </div>
+        <div class="brand-text">
+          <strong>Smart Media Archive</strong>
+          <span data-i18n="app_subtitle">مدیریت هوشمند آرشیو رسانه‌ای</span>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="navList">
+        <div class="nav-group-label" data-i18n="nav_group_overview">نمای کلی و جست‌وجو</div>
+        <button class="nav-item active" data-view="dashboard" id="nav-dashboard">
+          <span class="nav-icon">⌂</span><span data-i18n="nav_dashboard">داشبورد اصلی</span>
+        </button>
+        <button class="nav-item" data-view="drives" id="nav-drives">
+          <span class="nav-icon">▤</span><span data-i18n="nav_drives">مدیریت درایوها</span>
+        </button>
+        <button class="nav-item" data-view="folders" id="nav-folders">
+          <span class="nav-icon">❐</span><span data-i18n="nav_folders">پوشه‌ها و اتصال قسمت‌ها</span>
+        </button>
+        <button class="nav-item" data-view="search" id="nav-search">
+          <span class="nav-icon">⌕</span><span data-i18n="nav_search">جست‌وجوی هوشمند</span>
+        </button>
+        <button class="nav-item" data-view="media" id="nav-media">
+          <span class="nav-icon">▦</span><span data-i18n="nav_media">نمایش آثار پیدا‌شده</span>
+        </button>
+
+        <div class="nav-group-label" data-i18n="nav_group_scan">اسکن و سازمان‌دهی</div>
+        <button class="nav-item" data-view="scanner" id="nav-scanner">
+          <span class="nav-icon">↻</span><span data-i18n="nav_scanner">اسکن آرشیو</span>
+        </button>
+        <button class="nav-item" data-view="incoming" id="nav-incoming">
+          <span class="nav-icon">↓</span><span data-i18n="nav_incoming">مدیریت فایل‌های جدید</span>
+        </button>
+        <button class="nav-item" data-view="organizer" id="nav-organizer">
+          <span class="nav-icon">▤</span><span data-i18n="nav_organizer">مرتب‌سازی پوشه‌ها</span>
+        </button>
+        <button class="nav-item" data-view="tools" id="nav-tools">
+          <span class="nav-icon">⚡</span><span data-i18n="nav_tools">ابزارهای خودکار (All-in-One)</span>
+        </button>
+
+        <div class="nav-group-label" data-i18n="nav_group_smart">هوشمندسازی و گزارش‌ها</div>
+        <button class="nav-item" data-view="aliases" id="nav-aliases">
+          <span class="nav-icon">⇄</span><span data-i18n="nav_aliases">مدیریت نام‌های جایگزین</span>
+        </button>
+        <button class="nav-item" data-view="posters" id="nav-posters">
+          <span class="nav-icon">▣</span><span data-i18n="nav_posters">مدیریت پوسترها</span>
+        </button>
+        <button class="nav-item" data-view="episodes" id="nav-episodes">
+          <span class="nav-icon">☰</span><span data-i18n="nav_episodes">گزارش قسمت‌های ناقص</span>
+        </button>
+        <button class="nav-item" data-view="logs" id="nav-logs">
+          <span class="nav-icon">!</span><span data-i18n="nav_logs">گزارش خطاها و فعالیت‌ها</span>
+        </button>
+        <button class="nav-item" data-view="settings" id="nav-settings">
+          <span class="nav-icon">⚙</span><span data-i18n="nav_settings">تنظیمات و تلگرام</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <span data-i18n="version_badge">نسخه ۱.۱.۰ (اپن‌سورس)</span>
+        <button class="btn btn-sm" id="themeToggleBtn" title="تغییر پوسته روشن/تیره" data-i18n="theme_day">حالت روز</button>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-title-wrap">
+          <button class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Menu">☰</button>
+          <h1 class="topbar-title" id="pageTitle" data-i18n="nav_dashboard">داشبورد اصلی</h1>
+        </div>
+        <div class="topbar-actions">
+          <select id="langSelect" class="lang-select" aria-label="Language Selector"></select>
+          <div class="palette-picker" id="palettePicker" title="Color Palette">
+            <button type="button" class="palette-swatch active" data-palette="amber" aria-label="Amber"></button>
+            <button type="button" class="palette-swatch" data-palette="blue" aria-label="Blue"></button>
+            <button type="button" class="palette-swatch" data-palette="emerald" aria-label="Emerald"></button>
+            <button type="button" class="palette-swatch" data-palette="violet" aria-label="Violet"></button>
+            <button type="button" class="palette-swatch" data-palette="rose" aria-label="Rose"></button>
+          </div>
+          <button type="button" class="theme-pill-btn" id="topbarThemeBtn" data-i18n="theme_day">حالت روز</button>
+          <button type="button" class="theme-pill-btn" id="shortcutsHelpBtn" data-i18n="shortcuts_btn">میانبرها</button>
+          <span class="safety-indicator" id="safetyBadge" data-i18n="safety_ro">حالت فقط‌خواندنی فعال</span>
+          <button class="btn btn-sm btn-primary" id="quickScanSelectedBtn" data-i18n="quick_scan_btn">اسکن درایوهای انتخاب‌شده</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- 1. Dashboard -->
+        <section class="view active" id="view-dashboard">
+          <!-- One-Click Auto-Scan Hero -->
+          <div class="auto-scan-hero">
+            <div class="auto-scan-head">
+              <div>
+                <h2 class="auto-scan-title" data-i18n="autoscan_title">⚡ اسکن و بررسی خودکار با یک کلیک</h2>
+                <p class="panel-desc" data-i18n="autoscan_desc">نام درایو (مثل D: یا E:) یا نام اثر را وارد یا پیست کنید؛ برنامه خودش درایو مربوطه را اسکن، جست‌وجو و قسمت‌های ناقص/تکراری را بررسی می‌کند.</p>
+              </div>
+              <button class="btn btn-sm" data-goto="tools" data-i18n="all_in_one_btn">ابزارهای کامل (All-in-One)</button>
+            </div>
+            <div class="form-row">
+              <div class="field" style="flex:3;min-width:230px;">
+                <div class="input-tool-group">
+                  <input type="text" id="autoScanInput" data-i18n-ph="autoscan_placeholder" placeholder="مثلاً: D: یا F: یا مرتد جاودانه یا شکارچی شیطان یا Solo Leveling">
+                  <div class="input-tools-end">
+                    <button type="button" class="tool-icon-btn" data-paste-target="autoScanInput" data-i18n="paste">پیست</button>
+                    <button type="button" class="tool-icon-btn" data-copy-source="autoScanInput" data-i18n="copy">کپی</button>
+                    <button type="button" class="tool-icon-btn" data-clear-target="autoScanInput">×</button>
+                  </div>
+                </div>
+              </div>
+              <button class="btn btn-primary" id="autoScanSubmitBtn" data-i18n="autoscan_submit">اسکن و اجرای خودکار</button>
+            </div>
+            <div class="chip-row" id="autoScanChipsRow">
+              <button class="chip autoscan-chip" data-q="D:">درایو <bdi dir="ltr">D:</bdi></button>
+              <button class="chip autoscan-chip" data-q="E:">درایو <bdi dir="ltr">E:</bdi></button>
+              <button class="chip autoscan-chip" data-q="F:">درایو <bdi dir="ltr">F:</bdi></button>
+              <button class="chip autoscan-chip" data-q="مرتد جاودانه">مرتد جاودانه</button>
+              <button class="chip autoscan-chip" data-q="شکارچی شیطان">شکارچی شیطان</button>
+              <button class="chip autoscan-chip" data-q="Solo Leveling">Solo Leveling</button>
+            </div>
+            <div id="autoScanResultBox" style="display:none;" class="auto-scan-results"></div>
+          </div>
+
+          <div class="quick-actions-grid">
+            <button type="button" class="quick-action-tile" data-goto="tools" data-tooltab="autopilot">
+              <strong data-i18n="tile_autopilot_title">▶ اتوپایلوت (Autopilot)</strong>
+              <span data-i18n="tile_autopilot_desc">مرتب‌سازی، اصلاح نام، تکراری و بررسی تلگرام</span>
+            </button>
+            <button type="button" class="quick-action-tile" data-goto="tools" data-tooltab="marveldc">
+              <strong data-i18n="tile_marveldc_title">★ چک‌لیست Marvel / DC</strong>
+              <span data-i18n="tile_marveldc_desc">پیدا کردن انیمیشن‌ها و فیلم‌های غایب در آرشیو</span>
+            </button>
+            <button type="button" class="quick-action-tile" data-goto="tools" data-tooltab="missing">
+              <strong data-i18n="tile_missing_title">⌕ کمبود انیمه سالانه</strong>
+              <span data-i18n="tile_missing_desc">بررسی زنده AniList برای سال ۲۰۲۵ و ۲۰۲۶</span>
+            </button>
+            <button type="button" class="quick-action-tile" data-goto="settings">
+              <strong data-i18n="tile_telegram_title">⚙ تنظیمات تلگرام (API)</strong>
+              <span data-i18n="tile_telegram_desc">ثبت جداگانه api_id، api_hash و کانال‌ها</span>
+            </button>
+          </div>
+
+          <div class="kpi-grid" id="dashboardKpis"></div>
+
+          <div class="panel" id="dashboardScanBanner" style="display:none;">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">وضعیت اسکن جاری</h2>
+                <p class="panel-desc" id="liveScanText">در حال بررسی...</p>
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-sm" id="bannerPauseBtn">توقف موقت</button>
+                <button class="btn btn-sm btn-danger" id="bannerCancelBtn" data-i18n="cancel">لغو</button>
+              </div>
+            </div>
+            <div class="progress-track"><div class="progress-fill indeterminate"></div></div>
+          </div>
+
+          <div class="two-col">
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title" data-i18n="panel_drives_status">وضعیت درایوها</h2>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-sm btn-primary" id="dashAddDriveBtn" data-i18n="add_drive_btn">+ افزودن درایو</button>
+                  <button type="button" class="btn btn-sm" data-goto="folders" data-i18n="folders_add_btn">+ افزودن پوشه</button>
+                  <button class="btn btn-sm" data-goto="drives" data-i18n="panel_manage_drives">مدیریت درایوها</button>
+                </div>
+              </div>
+              <div class="table-wrap" id="dashboardDrivesTable"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title" data-i18n="panel_parse_test">تست سریع پردازش نام فایل</h2>
+              </div>
+              <p class="panel-desc" style="margin-bottom:10px;" data-i18n="panel_parse_desc">هر نام فایل یا پوشه را وارد کنید تا عنوان فارسی، انگلیسی، سال، فصل، قسمت و کیفیت استخراج شود.</p>
+              <div class="form-row">
+                <div class="field">
+                  <div class="input-tool-group">
+                    <input type="text" id="parseTestInput" class="ltr" value="Azure Legacy[2026][S3E03][069].[1080p].mkv">
+                    <div class="input-tools-end">
+                      <button type="button" class="tool-icon-btn" data-paste-target="parseTestInput" data-i18n="paste">پیست</button>
+                      <button type="button" class="tool-icon-btn" data-copy-source="parseTestInput" data-i18n="copy">کپی</button>
+                    </div>
+                  </div>
+                </div>
+                <button class="btn btn-primary" id="parseTestBtn" data-i18n="panel_parse_btn">تحلیل نام</button>
+              </div>
+              <div class="chip-row">
+                <button class="chip parse-sample" data-sample="Cang Yuan Tu - شکارچی شیطان">Cang Yuan Tu - شکارچی شیطان</button>
+                <button class="chip parse-sample" data-sample="Xian Ni - مرتد جاودانه">Xian Ni - مرتد جاودانه</button>
+                <button class="chip parse-sample" data-sample="Hexed&افسون [2026]">Hexed&افسون [2026]</button>
+                <button class="chip parse-sample" data-sample="black.clover[شبدر سیاه]">black.clover[شبدر سیاه]</button>
+                <button class="chip parse-sample" data-sample="One Peice[وان پیس=لوفی]">One Peice[وان پیس=لوفی]</button>
+              </div>
+              <div id="parseTestOutput" style="margin-top:12px;"></div>
+            </div>
+          </div>
+
+          <div class="panel" id="dashboardAnalyticsPanel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title" data-i18n="panel_analytics">تحلیل توزیع آرشیو و فضای دیسک</h2>
+                <p class="panel-desc" data-i18n="panel_analytics_desc">سهم انواع رسانه و میزان فضای استفاده‌شده هر درایو در یک نگاه.</p>
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn btn-sm" id="dashExportJsonBtn" data-i18n="export_backup_btn">خروجی JSON</button>
+                <button type="button" class="btn btn-sm" id="dashExportMissingCsvBtn" data-i18n="export_missing_csv">خروجی CSV ناقص‌ها</button>
+              </div>
+            </div>
+            <div class="analytics-grid" id="dashboardAnalyticsGrid"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title" data-i18n="panel_recent_logs">آخرین فعالیت‌های ثبت‌شده</h2>
+              <button class="btn btn-sm" data-goto="logs" data-i18n="panel_view_all">مشاهده همه</button>
+            </div>
+            <div id="dashboardRecentLogs"></div>
+          </div>
+        </section>
+
+        <!-- 2. Drives -->
+        <section class="view" id="view-drives">
+          <div class="alert alert-ok" data-i18n="drives_rule">
+            قانون امنیتی انتخاب درایو: برنامه فقط درایوهایی را که شما تیک بزنید اسکن می‌کند و هرگز بدون انتخاب شما به درایوهای دیگر دست نمی‌زند.
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title" data-i18n="drives_connected">درایوهای متصل به کامپیوتر</h2>
+                <p class="panel-desc" data-i18n="drives_connected_desc">یک درایو، چند درایو یا همه را انتخاب کنید و وضعیت هرکدام را جداگانه ببینید.</p>
+              </div>
+              <div class="btn-row">
+                <button class="btn" id="refreshDrivesBtn" data-i18n="refresh">به‌روزرسانی</button>
+                <button class="btn" id="restoreDrivesBtn" data-i18n="restore_defaults">بازگردانی پیش‌فرض</button>
+                <button class="btn" id="selectAllDrivesBtn" data-i18n="select_all">انتخاب همه</button>
+                <button class="btn" id="deselectAllDrivesBtn" data-i18n="deselect_all">لغو انتخاب همه</button>
+                <button class="btn btn-primary" id="scanSelectedDrivesBtn" data-i18n="quick_scan_btn">اسکن درایوهای انتخاب‌شده</button>
+              </div>
+            </div>
+            <div class="table-wrap" id="drivesTableWrap"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title" data-i18n="drives_add_title">افزودن درایو یا مسیر جدید</h2>
+                <p class="panel-desc" data-i18n="drives_add_desc">فقط حرف درایو (مثل G:) یا مسیر کامل (مثل G:\Anime) را وارد کنید. می‌توانید هر درایو دلخواه را از جدول بالا حذف یا کم کنید.</p>
+              </div>
+            </div>
+            <div class="chip-row" style="margin-top:0;margin-bottom:12px;">
+              <span style="font-size:11.5px;color:var(--text-muted);align-self:center;" data-i18n="drives_quick_pick">انتخاب سریع حرف درایو:</span>
+              <button type="button" class="chip drive-letter-chip" data-letter="C:"><bdi dir="ltr">C:\</bdi></button>
+              <button type="button" class="chip drive-letter-chip" data-letter="G:"><bdi dir="ltr">G:\</bdi></button>
+              <button type="button" class="chip drive-letter-chip" data-letter="H:"><bdi dir="ltr">H:\</bdi></button>
+              <button type="button" class="chip drive-letter-chip" data-letter="I:"><bdi dir="ltr">I:\</bdi></button>
+              <button type="button" class="chip drive-letter-chip" data-letter="J:"><bdi dir="ltr">J:\</bdi></button>
+              <button type="button" class="chip drive-letter-chip" data-letter="K:"><bdi dir="ltr">K:\</bdi></button>
+            </div>
+            <div class="form-row">
+              <div class="field" style="flex:2;">
+                <label data-i18n="drives_path_lbl">حرف یا مسیر کامل درایو / پوشه</label>
+                <div class="input-tool-group">
+                  <input type="text" id="customDrivePath" class="ltr" placeholder="G:\ or G:\Anime">
+                  <div class="input-tools-end">
+                    <button type="button" class="tool-icon-btn" data-paste-target="customDrivePath" data-i18n="paste">پیست</button>
+                    <button type="button" class="tool-icon-btn" data-copy-source="customDrivePath" data-i18n="copy">کپی</button>
+                  </div>
+                </div>
+              </div>
+              <div class="field" style="max-width:130px;min-width:100px;">
+                <label data-i18n="drives_label_lbl">برچسب (اختیاری)</label>
+                <input type="text" id="customDriveLabel" class="ltr" placeholder="G:">
+              </div>
+              <div class="field">
+                <label data-i18n="drives_name_lbl">نام نمایشی</label>
+                <input type="text" id="customDriveName" placeholder="Anime Drive">
+              </div>
+              <div class="field" style="max-width:150px;min-width:120px;">
+                <label data-i18n="drives_gb_lbl">ظرفیت (GB، اختیاری)</label>
+                <input type="number" id="customDriveTotalGb" min="1" placeholder="2000">
+              </div>
+              <div class="field">
+                <label data-i18n="drives_type_lbl">نوع محتوا</label>
+                <select id="customDriveHint">
+                  <option value="">All / همه</option>
+                  <option value="anime">Anime</option>
+                  <option value="donghua">Donghua</option>
+                  <option value="manhwa">Manhwa</option>
+                  <option value="movie">Movie</option>
+                  <option value="tv_series">TV Series</option>
+                </select>
+              </div>
+              <button class="btn btn-primary" id="addCustomDriveBtn" data-i18n="add_drive_btn">+ افزودن درایو</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2.5 Folders & Episode Alignment -->
+        <section class="view" id="view-folders">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title" data-i18n="folders_add_title">افزودن پوشه جدید به آرشیو</h2>
+                <p class="panel-desc" data-i18n="folders_add_desc">مسیر هر پوشه دلخواه را وارد کنید، آن را به اثر موجود وصل کنید یا اثر جدید بسازید و در صورت نیاز بازه قسمت‌ها را ثبت نمایید.</p>
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="field" style="flex:2;min-width:220px;">
+                <label>مسیر پوشه (Folder Path)</label>
+                <div class="input-tool-group">
+                  <input type="text" id="folderAddPath" class="ltr" placeholder="D:\Anime\Solo Leveling S2">
+                  <div class="input-tools-end">
+                    <button type="button" class="tool-icon-btn" data-paste-target="folderAddPath" data-i18n="paste">پیست</button>
+                    <button type="button" class="tool-icon-btn" data-copy-source="folderAddPath" data-i18n="copy">کپی</button>
+                  </div>
+                </div>
+              </div>
+              <div class="field" style="max-width:150px;">
+                <label>درایو</label>
+                <select id="folderAddDrive"></select>
+              </div>
+              <div class="field" style="min-width:190px;">
+                <label>اتصال به اثر موجود (اختیاری)</label>
+                <select id="folderAddAttachMedia"></select>
+              </div>
+            </div>
+            <div class="form-row" style="margin-top:10px;">
+              <div class="field">
+                <label>نام انگلیسی (برای اثر جدید)</label>
+                <input type="text" id="folderAddTitleEn" class="ltr" placeholder="Solo Leveling">
+              </div>
+              <div class="field">
+                <label>نام فارسی (اختیاری)</label>
+                <input type="text" id="folderAddTitleFa" placeholder="سولو لولینگ">
+              </div>
+              <div class="field" style="max-width:140px;">
+                <label>نوع محتوا</label>
+                <select id="folderAddType">
+                  <option value="anime">Anime</option>
+                  <option value="donghua">Donghua</option>
+                  <option value="manhwa">Manhwa</option>
+                  <option value="movie">Movie</option>
+                  <option value="tv_series">TV Series</option>
+                </select>
+              </div>
+              <div class="field" style="max-width:90px;min-width:80px;">
+                <label>فصل</label>
+                <input type="number" id="folderAddSeason" min="1" value="1">
+              </div>
+              <div class="field" style="max-width:105px;min-width:90px;">
+                <label>از قسمت</label>
+                <input type="number" id="folderAddEpFrom" min="1" placeholder="1">
+              </div>
+              <div class="field" style="max-width:105px;min-width:90px;">
+                <label>تا قسمت</label>
+                <input type="number" id="folderAddEpTo" min="1" placeholder="12">
+              </div>
+              <div class="field" style="max-width:110px;min-width:95px;">
+                <label>کیفیت</label>
+                <select id="folderAddQuality">
+                  <option value="1080p">1080p</option>
+                  <option value="720p">720p</option>
+                  <option value="2160p">2160p</option>
+                </select>
+              </div>
+              <button type="button" class="btn btn-primary" id="addFolderSubmitBtn" data-i18n="folders_add_btn">+ افزودن پوشه</button>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title" data-i18n="folders_link_title">وصل کردن چند پوشه برای تنظیم قسمت‌ها</h2>
+                <p class="panel-desc" data-i18n="folders_link_desc">دو یا چند پوشه را از جدول پایین تیک بزنید تا به یک اثر واحد متصل شوند و شماره‌گذاری فصل و قسمت‌ها به‌صورت خودکار یا دستی تنظیم شود.</p>
+              </div>
+              <span class="badge badge-info" id="folderLinkSelectedBadge">0 پوشه انتخاب‌شده</span>
+            </div>
+
+            <div class="form-row">
+              <div class="field" style="min-width:190px;">
+                <label>اثر مقصد (یا ساخت اثر یکپارچه)</label>
+                <select id="folderLinkTargetMedia"></select>
+              </div>
+              <div class="field">
+                <label>نام انگلیسی یکپارچه (اختیاری)</label>
+                <input type="text" id="folderLinkTitleEn" class="ltr" placeholder="Leave empty to use selected title">
+              </div>
+              <div class="field">
+                <label>نام فارسی یکپارچه (اختیاری)</label>
+                <input type="text" id="folderLinkTitleFa" placeholder="در صورت خالی بودن از اثر مقصد استفاده می‌شود">
+              </div>
+              <div class="field" style="flex:1.4;min-width:220px;">
+                <label>روش تنظیم قسمت‌ها بین پوشه‌ها</label>
+                <select id="folderLinkMode">
+                  <option value="auto_sequence" data-i18n="folders_mode_auto">ادامه خودکار شماره‌گذاری (پشت‌سرهم کردن قسمت‌ها)</option>
+                  <option value="keep" data-i18n="folders_mode_keep">حفظ شماره فصل و قسمت فعلی (ترکیب در یک اثر)</option>
+                  <option value="custom" data-i18n="folders_mode_custom">تنظیم دستی فصل و جابه‌جایی قسمت برای هر پوشه</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="folderLinkRulesBox" style="margin-top:12px;"></div>
+
+            <div class="btn-row" style="margin-top:12px;">
+              <button type="button" class="btn" id="folderLinkPreviewBtn" data-i18n="folders_link_preview_btn">پیش‌نمایش ترکیب قسمت‌ها</button>
+              <button type="button" class="btn btn-primary" id="folderLinkApplyBtn" data-i18n="folders_link_apply_btn">وصل کردن پوشه‌ها و تنظیم قسمت‌ها</button>
+              <button type="button" class="btn btn-sm" id="foldersClearSelBtn" data-i18n="deselect_all">لغو انتخاب همه</button>
+            </div>
+
+            <div id="folderLinkPreviewOut" style="margin-top:12px;"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title" data-i18n="folders_list_title">پوشه‌های ثبت‌شده در آرشیو</h2>
+              </div>
+              <button type="button" class="btn btn-sm" id="foldersRefreshBtn" data-i18n="refresh">به‌روزرسانی</button>
+            </div>
+            <div class="table-wrap" id="foldersTableWrap"></div>
+          </div>
+        </section>
+
+        <!-- 3. Smart Search -->
+        <section class="view" id="view-search">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">جست‌وجوی هوشمند چنداسمی</h2>
+                <p class="panel-desc">با نام فارسی، انگلیسی، لاتین، کوتاه‌شده یا حتی با غلط املایی جست‌وجو کنید. برنامه نام‌های جایگزین (Alias) را هم بررسی می‌کند.</p>
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="field" style="flex:3;min-width:240px;">
+                <label>نام اثر</label>
+                <div class="input-tool-group">
+                  <input type="text" id="searchQueryInput" placeholder="مثلاً: شکارچی شیطان، مرتد جاودانه، شبدر سیاه، وان پیس یا Xian Ni">
+                  <div class="input-tools-end">
+                    <button type="button" class="tool-icon-btn" data-paste-target="searchQueryInput">پیست</button>
+                    <button type="button" class="tool-icon-btn" data-copy-source="searchQueryInput">کپی</button>
+                    <button type="button" class="tool-icon-btn" data-clear-target="searchQueryInput">×</button>
+                  </div>
+                </div>
+              </div>
+              <div class="field" style="min-width:150px;">
+                <label>نوع محتوا</label>
+                <select id="searchMediaType">
+                  <option value="">همه</option>
+                </select>
+              </div>
+              <div class="field" style="min-width:205px;">
+                <label>فیلتر درایو</label>
+                <select id="searchDriveFilter">
+                  <option value="">همه درایوهای اسکن‌شده</option>
+                </select>
+              </div>
+              <button class="btn btn-primary" id="searchSubmitBtn">جست‌وجو</button>
+            </div>
+            <div class="chip-row">
+              <button class="chip search-chip" data-q="شکارچی شیطان">شکارچی شیطان</button>
+              <button class="chip search-chip" data-q="مرتد جاودانه">مرتد جاودانه</button>
+              <button class="chip search-chip" data-q="شبدر سیاه">شبدر سیاه</button>
+              <button class="chip search-chip" data-q="وان پیس">وان پیس</button>
+              <button class="chip search-chip" data-q="Azure Legacy">Azure Legacy</button>
+              <button class="chip search-chip" data-q="افسون">افسون</button>
+            </div>
+          </div>
+
+          <div id="searchStatusBanner"></div>
+          <div id="searchExpandedTerms"></div>
+          <div id="searchResultsContainer"></div>
+        </section>
+
+        <!-- 4. Media Library -->
+        <section class="view" id="view-media">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">نمایش آثار پیدا‌شده در آرشیو</h2>
+                <p class="panel-desc">آثار شناسایی‌شده از درایوهای اسکن‌شده. با کلیک روی هر اثر می‌توانید اطلاعات و نام‌های جایگزین را اصلاح کنید.</p>
+              </div>
+              <div class="btn-row">
+                <select id="mediaFilterType" style="width:160px;">
+                  <option value="">همه نوع‌ها</option>
+                </select>
+                <select id="mediaFilterCompleteness" style="width:160px;">
+                  <option value="">همه وضعیت‌ها</option>
+                  <option value="incomplete">ناقص</option>
+                  <option value="complete_so_far">بدون افتادگی</option>
+                </select>
+                <button class="btn" id="mediaRefreshBtn">به‌روزرسانی</button>
+              </div>
+            </div>
+            <div class="media-grid" id="mediaGrid"></div>
+          </div>
+        </section>
+
+        <!-- 5. Scanner -->
+        <section class="view" id="view-scanner">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">کنترل اسکن آرشیو (کاملاً فقط‌خواندنی)</h2>
+                <p class="panel-desc">در فاز اول، اسکنر هیچ فایلی را تغییر یا حذف نمی‌کند و قابلیت توقف و ادامه پس از بسته‌شدن برنامه دارد.</p>
+              </div>
+              <div class="btn-row">
+                <select id="scanTypeSelect" style="width:190px;">
+                  <option value="incremental">اسکن افزایشی (سریع)</option>
+                  <option value="full">اسکن کامل از ابتدا</option>
+                </select>
+                <button class="btn btn-primary" id="scannerStartBtn">شروع اسکن انتخاب‌شده‌ها</button>
+                <button class="btn" id="scannerPauseBtn">توقف موقت</button>
+                <button class="btn btn-danger" id="scannerCancelBtn">لغو</button>
+              </div>
+            </div>
+            <div id="scannerLiveBox"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">تاریخچه جلسات اسکن</h2>
+              <button class="btn btn-sm" id="scannerRefreshHistoryBtn">به‌روزرسانی</button>
+            </div>
+            <div class="table-wrap" id="scanSessionsTable"></div>
+          </div>
+        </section>
+
+        <!-- 6. Incoming Files -->
+        <section class="view" id="view-incoming">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">بررسی فایل‌های جدید (پوشه دانلودها)</h2>
+                <p class="panel-desc">مسیر پوشه دانلودها را بدهید تا برنامه نام‌ها را بخواند، با آرشیو مقایسه کند و فقط پیشنهاد بدهد (هیچ فایلی جابه‌جا نمی‌شود).</p>
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="field" style="flex:2;">
+                <label>مسیر پوشه فایل‌های جدید (Downloads)</label>
+                <div class="input-tool-group">
+                  <input type="text" id="incomingFolderInput" class="ltr" placeholder="مثلاً D:\Downloads">
+                  <div class="input-tools-end">
+                    <button type="button" class="tool-icon-btn" data-paste-target="incomingFolderInput">پیست</button>
+                    <button type="button" class="tool-icon-btn" data-copy-source="incomingFolderInput">کپی</button>
+                  </div>
+                </div>
+              </div>
+              <div class="field" style="flex:2;">
+                <label>مسیر مقصد پیش‌فرض برای پوشه‌های جدید (اختیاری)</label>
+                <div class="input-tool-group">
+                  <input type="text" id="incomingTargetRoot" class="ltr" placeholder="مثلاً D:\Anime">
+                  <div class="input-tools-end">
+                    <button type="button" class="tool-icon-btn" data-paste-target="incomingTargetRoot">پیست</button>
+                    <button type="button" class="tool-icon-btn" data-copy-source="incomingTargetRoot">کپی</button>
+                  </div>
+                </div>
+              </div>
+              <button class="btn btn-primary" id="analyzeIncomingBtn">بررسی و پیش‌نمایش</button>
+            </div>
+          </div>
+          <div id="incomingSummary"></div>
+          <div class="panel" id="incomingPreviewPanel" style="display:none;">
+            <div class="panel-header">
+              <h2 class="panel-title">نتیجه بررسی فایل‌های جدید</h2>
+              <button class="btn btn-sm btn-primary" data-goto="organizer">رفتن به تأیید و مرتب‌سازی</button>
+            </div>
+            <div class="table-wrap" id="incomingTable"></div>
+          </div>
+        </section>
+
+        <!-- 7. Organizer -->
+        <section class="view" id="view-organizer">
+          <div class="alert alert-warn">
+            <strong>حفاظت ایمنی:</strong> هیچ فایلی بدون تیک زدن و تأیید نهایی شما جابه‌جا نمی‌شود. فایل‌های تکراری و نام‌های مشکوک به‌صورت خودکار قفل می‌شوند تا بررسی دستی شوند.
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">مرتب‌سازی پوشه‌ها با پیش‌نمایش</h2>
+                <p class="panel-desc">ابتدا از بخش «مدیریت فایل‌های جدید» یک بررسی اجرا کنید یا اینجا مستقیم پیش‌نمایش بگیرید.</p>
+              </div>
+              <div class="btn-row">
+                <button class="btn" id="orgRunPreviewBtn">اجرای پیش‌نمایش</button>
+                <button class="btn btn-primary" id="orgApplyBtn" disabled>اعمال موارد انتخاب‌شده (با تأیید من)</button>
+              </div>
+            </div>
+            <div id="organizerTableWrap">
+              <div class="empty-state">هنوز پیش‌نمایشی تولید نشده است. از بخش مدیریت فایل‌های جدید مسیر پوشه دانلودها را بررسی کنید.</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 7.5 All-in-One Automated Tools -->
+        <section class="view" id="view-tools">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">ابزارهای خودکار یکپارچه (Anime &amp; Archive All-in-One)</h2>
+                <p class="panel-desc">تمامی ابزارهای مرتب‌سازی، پاکسازی دانلود، اصلاح نام، تشخیص تکراری، کمبود انیمه سالانه، چک‌لیست Marvel/DC و پخش هفتگی.</p>
+              </div>
+            </div>
+            <div class="tool-tabs" id="toolsTabBar">
+              <button type="button" class="tool-tab-btn active" data-tooltab="autopilot">اتوپایلوت (Autopilot)</button>
+              <button type="button" class="tool-tab-btn" data-tooltab="sort">مرتب‌سازی سال (Sort)</button>
+              <button type="button" class="tool-tab-btn" data-tooltab="clean">پاکسازی دانلود (Clean)</button>
+              <button type="button" class="tool-tab-btn" data-tooltab="fixnames">اصلاح نام‌ها (FixNames)</button>
+              <button type="button" class="tool-tab-btn" data-tooltab="dupes">تکراری‌ها (Dupes)</button>
+              <button type="button" class="tool-tab-btn" data-tooltab="missing">کمبود سالانه (AniList)</button>
+              <button type="button" class="tool-tab-btn" data-tooltab="marveldc">مارول و دی‌سی (Marvel/DC)</button>
+              <button type="button" class="tool-tab-btn" data-tooltab="airing">پخش هفتگی (Airing)</button>
+            </div>
+            <div id="toolsTabContent">
+              <div class="empty-state">یک ابزار را از بالا انتخاب کنید.</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 8. Aliases -->
+        <section class="view" id="view-aliases">
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">افزودن نام جایگزین جدید</h2>
+              <p class="panel-desc">مثلاً: Xian Ni = مرتد جاودانه — پس از ذخیره در تمام جست‌وجوهای بعدی استفاده می‌شود.</p>
+            </div>
+            <div class="form-row">
+              <div class="field">
+                <label>نام اصلی (انگلیسی یا فارسی)</label>
+                <div class="input-tool-group">
+                  <input type="text" id="aliasPrimaryInput" placeholder="مثلاً Xian Ni">
+                  <div class="input-tools-end">
+                    <button type="button" class="tool-icon-btn" data-paste-target="aliasPrimaryInput" data-i18n="paste">پیست</button>
+                    <button type="button" class="tool-icon-btn" data-copy-source="aliasPrimaryInput" data-i18n="copy">کپی</button>
+                  </div>
+                </div>
+              </div>
+              <div class="field">
+                <label>نام جایگزین (معادل)</label>
+                <div class="input-tool-group">
+                  <input type="text" id="aliasSecondaryInput" placeholder="مثلاً مرتد جاودانه">
+                  <div class="input-tools-end">
+                    <button type="button" class="tool-icon-btn" data-paste-target="aliasSecondaryInput" data-i18n="paste">پیست</button>
+                    <button type="button" class="tool-icon-btn" data-copy-source="aliasSecondaryInput" data-i18n="copy">کپی</button>
+                  </div>
+                </div>
+              </div>
+              <button class="btn btn-primary" id="aliasAddBtn">ذخیره ارتباط</button>
+            </div>
+            <div class="form-row" style="margin-top:12px;padding-top:12px;border-top:1px dashed var(--border);">
+              <div class="field" style="flex:3;">
+                <label>افزودن گروهی (هر خط: <bdi dir="ltr">English = فارسی = Alias</bdi>)</label>
+                <textarea id="aliasBulkInput" rows="2" placeholder="Solo Leveling = سولو لولینگ = تک‌رو&#10;Attack on Titan = حمله به تایتان"></textarea>
+              </div>
+              <button type="button" class="btn" id="aliasBulkImportBtn">افزودن گروهی</button>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">گروه‌های نام جایگزین ذخیره‌شده</h2>
+              <input type="text" id="aliasSearchInput" placeholder="فیلتر نام‌های جایگزین..." style="width:240px;">
+            </div>
+            <div id="aliasesListWrap"></div>
+          </div>
+        </section>
+
+        <!-- 9. Posters -->
+        <section class="view" id="view-posters">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">مدیریت پوستر و کاور پوشه‌ها</h2>
+                <p class="panel-desc">برنامه هرگز پوستر تصادفی انتخاب نمی‌کند. نتایج AniList / Kitsu / Open Library / TMDB را ببینید و پوستر صحیح را تأیید یا به‌صورت دستی بارگذاری کنید.</p>
+              </div>
+              <div class="btn-row">
+                <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
+                  <input type="checkbox" id="posterMissingOnly" checked> فقط آثار بدون پوستر
+                </label>
+                <button class="btn btn-sm" id="postersRefreshBtn">به‌روزرسانی</button>
+              </div>
+            </div>
+            <div class="media-grid" id="postersMediaGrid"></div>
+          </div>
+        </section>
+
+        <!-- 10. Episodes Report -->
+        <section class="view" id="view-episodes">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">گزارش فصل‌ها، قسمت‌های ناقص، تکراری و مانهوا</h2>
+                <p class="panel-desc">بررسی بر اساس شماره واقعی قسمت و چپتر (نه فقط تعداد فایل‌ها) شامل آرشیوهای ZIP / RAR مانهوا.</p>
+              </div>
+              <div class="btn-row">
+                <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
+                  <input type="checkbox" id="episodesIssuesOnly"> فقط موارد ناقص یا تکراری
+                </label>
+                <button type="button" class="btn btn-sm btn-primary" data-goto="folders" data-i18n="folders_link_apply_btn">وصل کردن پوشه‌ها و تنظیم قسمت‌ها</button>
+                <button class="btn btn-sm" id="episodesRefreshBtn">به‌روزرسانی گزارش</button>
+              </div>
+            </div>
+            <div id="episodesReportWrap"></div>
+          </div>
+        </section>
+
+        <!-- 11. Logs & Errors -->
+        <section class="view" id="view-logs">
+          <div class="panel">
+            <div class="tabs">
+              <button class="tab-btn active" data-logtab="activity">گزارش فعالیت‌ها</button>
+              <button class="tab-btn" data-logtab="errors">خطاهای اسکن</button>
+            </div>
+            <div id="logsTabContent"></div>
+          </div>
+        </section>
+
+        <!-- 12. Settings & Telegram -->
+        <section class="view" id="view-settings">
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title" data-i18n="settings_general">تنظیمات عمومی برنامه</h2>
+              <button class="btn btn-primary" id="saveSettingsBtn" data-i18n="save_settings">ذخیره تنظیمات</button>
+            </div>
+            <div class="two-col">
+              <div style="display:flex;flex-direction:column;gap:12px;">
+                <div class="field">
+                  <label data-i18n="settings_lang_lbl">زبان رابط کاربری (Interface Language)</label>
+                  <select id="set-language"></select>
+                </div>
+                <div class="field">
+                  <label>الگوی نام استاندارد پوشه جدید</label>
+                  <input type="text" id="set-folder_template" class="ltr">
+                </div>
+                <div class="field">
+                  <label>نام فایل پوستر داخل پوشه اثر</label>
+                  <input type="text" id="set-poster_filename" class="ltr">
+                </div>
+                <div class="field">
+                  <label>پوشه پیش‌فرض فایل‌های جدید (Downloads)</label>
+                  <div class="input-tool-group">
+                    <input type="text" id="set-incoming_folder" class="ltr">
+                    <div class="input-tools-end">
+                      <button type="button" class="tool-icon-btn" data-paste-target="set-incoming_folder" data-i18n="paste">پیست</button>
+                      <button type="button" class="tool-icon-btn" data-copy-source="set-incoming_folder" data-i18n="copy">کپی</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="field">
+                  <label>کلید API سرویس TMDB (اختیاری - برای فیلم و سریال)</label>
+                  <div class="input-tool-group">
+                    <input type="password" id="set-tmdb_api_key" class="ltr" placeholder="Optional">
+                    <div class="input-tools-end">
+                      <button type="button" class="tool-icon-btn" data-paste-target="set-tmdb_api_key" data-i18n="paste">پیست</button>
+                      <button type="button" class="tool-icon-btn" data-toggle-pass="set-tmdb_api_key" data-i18n="show">نمایش</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:12px;">
+                <div class="field">
+                  <label>آستانه شباهت جست‌وجوی هوشمند (۵۰ تا ۹۵)</label>
+                  <input type="number" id="set-fuzzy_threshold" min="40" max="98">
+                </div>
+                <div class="field">
+                  <label>کیفیت ترجیحی</label>
+                  <select id="set-preferred_quality">
+                    <option value="1080p">1080p</option>
+                    <option value="720p">720p</option>
+                    <option value="2160p">2160p (4K)</option>
+                  </select>
+                </div>
+                <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:6px;">
+                  <input type="checkbox" id="set-read_only_mode">
+                  حالت فقط‌خواندنی (پیشنهادی برای فاز اول)
+                </label>
+                <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                  <input type="checkbox" id="set-online_lookup_enabled">
+                  فعال‌بودن دریافت آنلاین پوستر و اطلاعات
+                </label>
+                <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                  <input type="checkbox" id="set-save_secondary_poster">
+                  ذخیره نسخه دوم پوستر با نام folder.jpg
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title" data-i18n="settings_backup_title">نسخه پشتیبان، خروجی و متن‌باز</h2>
+                <p class="panel-desc" data-i18n="settings_backup_desc">خروجی کامل JSON از کل آرشیو و نام‌های جایگزین بگیرید یا فایل CSV قسمت‌های ناقص را ذخیره کنید.</p>
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn btn-primary" id="settingsExportJsonBtn" data-i18n="export_backup_btn">خروجی JSON</button>
+                <button type="button" class="btn" id="settingsExportCsvBtn" data-i18n="export_missing_csv">خروجی CSV ناقص‌ها</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Separate Telegram API ID & API Hash Panel -->
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title" data-i18n="settings_tg_title">اتصال تلگرام (جای جداگانه api_id و api_hash)</h2>
+                <p class="panel-desc" data-i18n="settings_tg_desc">مقادیر را از my.telegram.org دریافت و وارد کنید. اطلاعات فقط در نشست جاری نگهداری می‌شوند و در لاگ‌ها ثبت نمی‌گردند.</p>
+              </div>
+              <span class="badge badge-info" id="telegramModuleBadge">در حال بررسی...</span>
+            </div>
+
+            <div class="tg-cred-grid">
+              <div class="tg-cred-card">
+                <div class="tg-cred-card-head">
+                  <label for="tgApiIdInput">API ID (عدد)</label>
+                  <span class="badge" id="tgApiIdBadge">ثبت‌نشده</span>
+                </div>
+                <div class="input-tool-group">
+                  <input type="text" id="tgApiIdInput" class="ltr" placeholder="مثال: 12345678" inputmode="numeric">
+                  <div class="input-tools-end">
+                    <button type="button" class="tool-icon-btn" data-paste-target="tgApiIdInput" data-i18n="paste">پیست</button>
+                    <button type="button" class="tool-icon-btn" data-copy-source="tgApiIdInput" data-i18n="copy">کپی</button>
+                  </div>
+                </div>
+                <span class="tg-hint">فقط عدد (۴ تا ۱۵ رقم)</span>
+              </div>
+
+              <div class="tg-cred-card">
+                <div class="tg-cred-card-head">
+                  <label for="tgApiHashInput">API Hash (کلید محرمانه)</label>
+                  <span class="badge" id="tgApiHashBadge">ثبت‌نشده</span>
+                </div>
+                <div class="input-tool-group">
+                  <input type="password" id="tgApiHashInput" class="ltr" placeholder="رشته ۳۲ کاراکتری هگز">
+                  <div class="input-tools-end">
+                    <button type="button" class="tool-icon-btn" data-toggle-pass="tgApiHashInput" data-i18n="show">نمایش</button>
+                    <button type="button" class="tool-icon-btn" data-paste-target="tgApiHashInput" data-i18n="paste">پیست</button>
+                    <button type="button" class="tool-icon-btn" data-copy-source="tgApiHashInput" data-i18n="copy">کپی</button>
+                  </div>
+                </div>
+                <span class="tg-hint">به‌صورت مخفی نمایش داده می‌شود</span>
+              </div>
+
+              <div class="tg-cred-card">
+                <div class="tg-cred-card-head">
+                  <label for="tgProxyInput">Proxy SOCKS5 (اختیاری)</label>
+                  <span class="badge">اختیاری</span>
+                </div>
+                <div class="input-tool-group">
+                  <input type="text" id="tgProxyInput" class="ltr" placeholder="127.0.0.1:1080">
+                  <div class="input-tools-end">
+                    <button type="button" class="tool-icon-btn" data-paste-target="tgProxyInput" data-i18n="paste">پیست</button>
+                    <button type="button" class="tool-icon-btn" data-copy-source="tgProxyInput" data-i18n="copy">کپی</button>
+                  </div>
+                </div>
+                <span class="tg-hint">در صورت نیاز به فیلترشکن محلی</span>
+              </div>
+            </div>
+
+            <div class="btn-row" style="margin-bottom:14px;">
+              <button type="button" class="btn btn-primary" id="tgSaveCredsBtn" data-i18n="settings_tg_save">ذخیره api_id و api_hash</button>
+              <button type="button" class="btn btn-success" id="tgCheckStatusBtn" data-i18n="settings_tg_check">بررسی وضعیت اتصال</button>
+              <button type="button" class="btn btn-danger" id="tgClearCredsBtn" data-i18n="settings_tg_clear">پاک کردن اطلاعات تلگرام</button>
+            </div>
+            <div class="alert" id="tgStatusInfoBox" style="font-size:12px;">
+              برای دانلود و ورود واقعی (MTProto)، همین برنامه را با Python روی سیستم محلی اجرا کنید؛ در محیط وب اطلاعات فقط در حافظه نشست برای بررسی و آماده‌سازی نگهداری می‌شوند.
+            </div>
+          </div>
+
+          <!-- Bulk Telegram Channels Manager -->
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">کانال‌های جست‌وجوی تلگرام (<span id="tgChannelsCount">0</span> کانال)</h2>
+                <p class="panel-desc">لینک‌های <bdi dir="ltr">t.me/...</bdi> یا آیدی‌های <bdi dir="ltr">@name</bdi> را یک‌جا پیست و اضافه کنید.</p>
+              </div>
+              <button type="button" class="btn btn-sm" id="tgCopyAllChannelsBtn">کپی همه کانال‌ها</button>
+            </div>
+            <div class="form-row" style="margin-bottom:12px;">
+              <div class="field" style="flex:3;">
+                <div class="input-tool-group">
+                  <textarea id="tgBulkChannelsInput" class="ltr" rows="2" placeholder="https://t.me/AnimotionArt&#10;@AnimeLand_a"></textarea>
+                  <div class="input-tools-end" style="flex-direction:column;justify-content:center;padding:4px;">
+                    <button type="button" class="tool-icon-btn" data-paste-target="tgBulkChannelsInput">پیست</button>
+                    <button type="button" class="tool-icon-btn" data-clear-target="tgBulkChannelsInput">پاک</button>
+                  </div>
+                </div>
+              </div>
+              <button type="button" class="btn btn-primary" id="tgImportChannelsBtn">افزودن گروهی کانال‌ها</button>
+            </div>
+            <div class="channel-grid" id="tgChannelsGrid"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">منابع دلخواه (کانال، Saved Messages و وب‌سایت)</h2>
+                <p class="panel-desc">Saved Messages همیشه به‌صورت فقط‌خواندنی ثبت می‌شود.</p>
+              </div>
+            </div>
+            <div class="form-row" style="margin-bottom:14px;">
+              <div class="field">
+                <label>عنوان منبع</label>
+                <input type="text" id="tgTitle" placeholder="مثلاً کانال انیمه">
+              </div>
+              <div class="field">
+                <label>نوع</label>
+                <select id="tgType">
+                  <option value="channel">کانال تلگرام</option>
+                  <option value="saved_messages">Saved Messages (فقط‌خواندنی)</option>
+                  <option value="website">وب‌سایت</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>آیدی یا آدرس</label>
+                <div class="input-tool-group">
+                  <input type="text" id="tgIdentifier" class="ltr" placeholder="@channel_name">
+                  <div class="input-tools-end">
+                    <button type="button" class="tool-icon-btn" data-paste-target="tgIdentifier">پیست</button>
+                    <button type="button" class="tool-icon-btn" data-copy-source="tgIdentifier">کپی</button>
+                  </div>
+                </div>
+              </div>
+              <button class="btn btn-primary" id="tgAddBtn">ثبت منبع</button>
+            </div>
+            <div id="telegramSourcesWrap"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Shared Modal -->
+  <div class="modal-backdrop" id="modalBackdrop">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="modalTitle">جزئیات</h3>
+        <button class="btn btn-sm" id="modalCloseBtn">بستن</button>
+      </div>
+      <div id="modalBody"></div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="/static/js/i18n.js"></script>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>
