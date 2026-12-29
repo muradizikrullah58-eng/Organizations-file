@@ -1,4 +1,4 @@
-import { ARCHIVE_EXTENSIONS } from './config';
+import { ARCHIVE_EXTENSIONS } from './config.ts';
 
 export interface EpisodeFileRow {
   id: number;

@@ -1,5 +1,5 @@
-import { cleanPathTail, parseMediaName, scoreCandidate } from './metadata';
-import type { ArchiveStore } from './store';
+import { cleanPathTail, parseMediaName, scoreCandidate } from './metadata.ts';
+import type { ArchiveStore } from './store.ts';
 
 export const DEFAULT_TELEGRAM_CHANNELS: string[] = [
   'AnimotionArt',

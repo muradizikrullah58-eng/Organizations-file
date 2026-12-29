@@ -10,12 +10,22 @@ import {
   checkMissingMarvelDc,
   fetchAiringStatus,
   fetchMissingAnimeByYear,
-} from './server/anime_all';
-import { APP_NAME, APP_VERSION, MEDIA_TYPES } from './server/config';
-import { analyzeEpisodesForItem } from './server/episodes';
-import { compactKey, parseMediaName } from './server/metadata';
-import { searchPosterCandidates } from './server/posters';
-import { ArchiveStore, type OrganizerPlanItem } from './server/store';
+} from './server/anime_all.ts';
+import { APP_NAME, APP_VERSION, MEDIA_TYPES } from './server/config.ts';
+import { analyzeEpisodesForItem } from './server/episodes.ts';
+import { compactKey, parseMediaName } from './server/metadata.ts';
+import { searchPosterCandidates } from './server/posters.ts';
+import {
+  GITHUB_ACTIONS_URL,
+  GITHUB_RELEASES_URL,
+  GITHUB_REPO,
+  GITHUB_REPO_URL,
+  buildLocalReleaseBundles,
+  fetchGitHubReleases,
+  resolveSafeReleaseFile,
+  scanLocalReleases,
+} from './server/releases.ts';
+import { ArchiveStore, type OrganizerPlanItem } from './server/store.ts';
 
 const candidateRoots = [
   process.env.SMAM_ROOT || '',
@@ -631,6 +641,48 @@ app.post('/api/tools/autopilot/run', (req: Request, res: Response) => {
   ];
   store.logActivity(`اتوپایلوت (${previewOnly ? 'پیش‌نمایش' : 'اجرا'}) تکمیل شد.`, 'action', 'autopilot');
   res.json({ preview: previewOnly, steps });
+});
+
+// --- Releases & Downloads ---
+const RELEASE_DIR = path.resolve(APP_ROOT, 'release');
+
+app.get('/api/releases', async (req: Request, res: Response) => {
+  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  const localPackages = scanLocalReleases(RELEASE_DIR);
+  const github = await fetchGitHubReleases(forceRefresh);
+  res.json({
+    current_version: APP_VERSION,
+    repo: GITHUB_REPO,
+    repo_url: GITHUB_REPO_URL,
+    releases_url: GITHUB_RELEASES_URL,
+    actions_url: GITHUB_ACTIONS_URL,
+    local_packages: localPackages,
+    github,
+  });
+});
+
+app.post('/api/releases/build', async (_req: Request, res: Response) => {
+  try {
+    const localPackages = await buildLocalReleaseBundles(APP_ROOT);
+    store.logActivity(`بسته‌های Release نسخه ${APP_VERSION} با موفقیت ساخته شدند.`, 'action', 'releases');
+    res.json({
+      ok: true,
+      current_version: APP_VERSION,
+      local_packages: localPackages,
+      message: `بسته‌های قابل دانلود نسخه ${APP_VERSION} ساخته شدند.`,
+    });
+  } catch (err) {
+    res.status(500).json({ detail: (err as Error).message });
+  }
+});
+
+app.get('/api/releases/download/:filename', (req: Request, res: Response) => {
+  const safePath = resolveSafeReleaseFile(RELEASE_DIR, req.params.filename);
+  if (!safePath) {
+    res.status(404).json({ detail: 'فایل بسته Release یافت نشد.' });
+    return;
+  }
+  res.download(safePath, path.basename(safePath));
 });
 
 // SPA fallback

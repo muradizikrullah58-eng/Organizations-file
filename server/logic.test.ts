@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { compressRanges, analyzeEpisodesForItem } from './episodes';
 import { normalizePersian, parseMediaName, scoreCandidate } from './metadata';
 import { ArchiveStore } from './store';
@@ -8,6 +11,12 @@ import {
   extractTelegramHandles,
   checkMissingMarvelDc,
 } from './anime_all';
+import {
+  classifyReleaseArtifact,
+  formatByteSize,
+  resolveSafeReleaseFile,
+  scanLocalReleases,
+} from './releases';
 
 test('normalizePersian converts Persian digits and Arabic letters', () => {
   assert.equal(normalizePersian('فصل ۲ قسمت ۱۲ ي ك'), 'فصل 2 قسمت 12 ی ک');
@@ -269,6 +278,32 @@ test('ArchiveStore links multiple folders and auto-sequences overlapping episode
   assert.deepEqual(applied.episode_analysis.seasons[0].present_ranges, ['1-8']);
   assert.equal(applied.episode_analysis.folders.length, 2);
   assert.equal(applied.episode_analysis.total_duplicate_episodes, 0);
+});
+
+test('Releases module classifies artifacts, formats sizes, blocks path traversal, and scans local packages', () => {
+  assert.equal(classifyReleaseArtifact('SmartMediaArchiveManager-Setup.exe').kind, 'setup_exe');
+  assert.equal(classifyReleaseArtifact('SmartMediaArchiveManager.exe').kind, 'standalone_exe');
+  assert.equal(classifyReleaseArtifact('SmartMediaArchiveManager-Portable-v1.1.0.zip').kind, 'portable_zip');
+  assert.equal(classifyReleaseArtifact('SmartMediaArchiveManager-Universal-Node-v1.1.0.tar.gz').kind, 'universal_tar');
+  assert.equal(formatByteSize(1536), '1.5 KB');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'smam-rel-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'SmartMediaArchiveManager-Portable-v1.1.0.zip'), 'zipbytes');
+    fs.writeFileSync(path.join(tmpDir, 'SmartMediaArchiveManager-Universal-Node-v1.1.0.tar.gz'), 'tarbytes');
+    fs.writeFileSync(path.join(tmpDir, 'notes.txt'), 'ignored');
+
+    assert.equal(resolveSafeReleaseFile(tmpDir, '../package.json'), null);
+    assert.equal(resolveSafeReleaseFile(tmpDir, 'nested/file.zip'), null);
+    assert.ok(resolveSafeReleaseFile(tmpDir, 'SmartMediaArchiveManager-Portable-v1.1.0.zip'));
+
+    const items = scanLocalReleases(tmpDir);
+    assert.equal(items.length, 2);
+    assert.equal(items[0].kind, 'portable_zip');
+    assert.equal(items[1].kind, 'universal_tar');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 

@@ -1,4 +1,4 @@
-import { scoreCandidate } from './metadata';
+import { scoreCandidate } from './metadata.ts';
 
 export interface PosterCandidate {
   title: string;

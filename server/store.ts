@@ -1,13 +1,13 @@
-import { DEFAULT_TELEGRAM_CHANNELS, extractTelegramHandles } from './anime_all';
-import { BUILTIN_ALIAS_GROUPS, DEFAULT_SETTINGS } from './config';
-import { analyzeEpisodesForItem, compressRanges, type EpisodeFileRow, type MediaItemSummary } from './episodes';
+import { DEFAULT_TELEGRAM_CHANNELS, extractTelegramHandles } from './anime_all.ts';
+import { BUILTIN_ALIAS_GROUPS, DEFAULT_SETTINGS } from './config.ts';
+import { analyzeEpisodesForItem, compressRanges, type EpisodeFileRow, type MediaItemSummary } from './episodes.ts';
 import {
   compactKey,
   detectLanguage,
   normalizeForSearch,
   parseMediaName,
   scoreCandidate,
-} from './metadata';
+} from './metadata.ts';
 
 export interface DriveRecord {
   id: number;

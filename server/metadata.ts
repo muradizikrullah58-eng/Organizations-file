@@ -5,7 +5,7 @@ import {
   BOOK_EXTENSIONS,
   GAME_EXTENSIONS,
   VIDEO_EXTENSIONS,
-} from './config';
+} from './config.ts';
 
 const DIGIT_MAP: Record<string, string> = {
   '۰': '0', '۱': '1', '۲': '2', '۳': '3', '۴': '4',

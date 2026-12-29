@@ -73,6 +73,9 @@
         <button class="nav-item" data-view="settings" id="nav-settings">
           <span class="nav-icon">⚙</span><span data-i18n="nav_settings">تنظیمات و تلگرام</span>
         </button>
+        <button class="nav-item" data-view="releases" id="nav-releases">
+          <span class="nav-icon">⬇</span><span data-i18n="nav_releases">نسخه‌ها و Releases</span>
+        </button>
       </nav>
 
       <div class="sidebar-footer">
@@ -815,6 +818,7 @@
               <div class="btn-row">
                 <button type="button" class="btn btn-primary" id="settingsExportJsonBtn" data-i18n="export_backup_btn">خروجی JSON</button>
                 <button type="button" class="btn" id="settingsExportCsvBtn" data-i18n="export_missing_csv">خروجی CSV ناقص‌ها</button>
+                <button type="button" class="btn" data-goto="releases" data-i18n="nav_releases">نسخه‌ها و Releases</button>
               </div>
             </div>
           </div>
@@ -944,6 +948,36 @@
               <button class="btn btn-primary" id="tgAddBtn">ثبت منبع</button>
             </div>
             <div id="telegramSourcesWrap"></div>
+          </div>
+        </section>
+
+        <!-- 13. Releases & Downloads -->
+        <section class="view" id="view-releases">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title" data-i18n="releases_local_title">بسته‌های آماده همین نسخه (Local Releases)</h2>
+                <p class="panel-desc" data-i18n="releases_local_desc">فایل‌های فشرده و بسته‌های آماده نسخه جاری را مستقیم از همین‌جا بسازید و دانلود کنید.</p>
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn btn-primary" id="releasesBuildBtn" data-i18n="releases_build_btn">ساخت / به‌روزرسانی بسته‌ها</button>
+                <button type="button" class="btn" id="releasesRefreshBtn" data-i18n="refresh">به‌روزرسانی</button>
+                <a class="btn" id="releasesOpenGithubLink" href="https://github.com/muradizikrullah58-eng/smart-media-archive-manager/releases" target="_blank" rel="noopener noreferrer" data-i18n="releases_open_github">باز کردن GitHub Releases</a>
+              </div>
+            </div>
+            <div id="releasesLocalWrap"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title" data-i18n="releases_github_title">انتشارهای گیت‌هاب (GitHub Releases)</h2>
+                <p class="panel-desc" data-i18n="releases_github_desc">نمایش زنده فایل‌های Setup.exe، EXE مستقل و Portable منتشرشده در مخزن گیت‌هاب شما.</p>
+              </div>
+              <span class="badge badge-info" id="releasesSyncBadge">v1.1.0</span>
+            </div>
+            <div id="releasesGithubStatusNote"></div>
+            <div id="releasesGithubWrap" style="margin-top:12px;"></div>
           </div>
         </section>
       </main>

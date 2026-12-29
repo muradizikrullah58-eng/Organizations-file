@@ -191,6 +191,7 @@ function applyLanguage(lang, syncBackend = false) {
   if (STATE.view === "dashboard") loadDashboard();
   else if (STATE.view === "drives") loadDrives();
   else if (STATE.view === "folders") loadFoldersView();
+  else if (STATE.view === "releases") loadReleasesView();
 }
 
 function applyTheme(theme) {
@@ -262,6 +263,7 @@ function switchView(view, toolTabOverride = null) {
   if (view === "episodes") loadEpisodesOverview();
   if (view === "logs") loadLogsView();
   if (view === "settings") loadSettingsView();
+  if (view === "releases") loadReleasesView();
 }
 
 async function openInExplorer(path) {
@@ -1982,6 +1984,9 @@ function init() {
     }
   });
 
+  document.getElementById("releasesBuildBtn")?.addEventListener("click", handleBuildReleases);
+  document.getElementById("releasesRefreshBtn")?.addEventListener("click", () => loadReleasesView(true));
+
   loadDashboard();
   runParseTest();
 }
@@ -2393,6 +2398,141 @@ async function runFolderLinkApply() {
     loadDashboard();
   } catch (e) {
     toast(e.message, "err");
+  }
+}
+
+/* --- Releases & Downloads --- */
+async function loadReleasesView(forceRefresh = false) {
+  const localWrap = document.getElementById("releasesLocalWrap");
+  const ghWrap = document.getElementById("releasesGithubWrap");
+  const noteWrap = document.getElementById("releasesGithubStatusNote");
+  const syncBadge = document.getElementById("releasesSyncBadge");
+  if (!localWrap || !ghWrap) return;
+
+  localWrap.innerHTML = `<div class="empty-state">در حال بررسی بسته‌های Release...</div>`;
+  try {
+    const data = await api(`/api/releases${forceRefresh ? "?refresh=1" : ""}`);
+    const ghLink = document.getElementById("releasesOpenGithubLink");
+    if (ghLink && data.releases_url) ghLink.href = data.releases_url;
+
+    const locals = data.local_packages || [];
+    localWrap.innerHTML = locals.length
+      ? `
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>نام فایل (Package)</th>
+                <th>نوع بسته</th>
+                <th>حجم</th>
+                <th>تاریخ ساخت</th>
+                <th>دانلود</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${locals
+                .map(
+                  (pkg) => `
+                  <tr>
+                    <td><strong class="bidi-ltr">${esc(pkg.name)}</strong></td>
+                    <td><span class="badge badge-info">${esc(pkg.label)}</span></td>
+                    <td>${esc(pkg.size_label)}</td>
+                    <td>${fmtDate(pkg.updated_at)}</td>
+                    <td>
+                      <a class="btn btn-sm btn-primary" href="${esc(pkg.download_url)}" download="${esc(pkg.name)}">${t("releases_download_btn")}</a>
+                    </td>
+                  </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      `
+      : `<div class="empty-state">هنوز بسته‌ای ساخته نشده است. روی دکمه «${t("releases_build_btn")}» کلیک کنید.</div>`;
+
+    const gh = data.github || { status: "offline", releases: [] };
+    const ghReleases = gh.releases || [];
+    const hasCurrentVersionOnGh = ghReleases.some(
+      (r) => String(r.tag_name || "").replace(/^v/i, "") === String(data.current_version || "").replace(/^v/i, "")
+    );
+
+    if (syncBadge) {
+      syncBadge.textContent = hasCurrentVersionOnGh
+        ? `v${data.current_version} منتشرشده در گیت‌هاب`
+        : `نسخه محلی v${data.current_version}`;
+      syncBadge.className = hasCurrentVersionOnGh ? "badge badge-ok" : "badge badge-warn";
+    }
+
+    if (noteWrap) {
+      if (!hasCurrentVersionOnGh) {
+        noteWrap.innerHTML = `
+          <div class="alert alert-warn">
+            نسخه فعلی <strong>v${esc(data.current_version)}</strong> هنوز به مخزن گیت‌هاب پوش نشده است (مخزن فعلی آخرین بار تا
+            <code>${esc(ghReleases[0]?.tag_name || "—")}</code> منتشر شده).
+            پس از پوش کردن تغییرات روی شاخه <code>main</code>، گیت‌هاب به‌صورت خودکار فایل‌های
+            <strong>Setup.exe</strong>، <strong>SmartMediaArchiveManager.exe</strong> و <strong>Portable-win64.zip</strong> را در صفحه
+            <a href="${esc(data.releases_url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);text-decoration:underline;">GitHub Releases</a>
+            منتشر می‌کند.
+          </div>`;
+      } else {
+        noteWrap.innerHTML = `
+          <div class="alert alert-ok">نسخه <strong>v${esc(data.current_version)}</strong> روی GitHub Releases فعال و آماده دانلود است.</div>`;
+      }
+    }
+
+    ghWrap.innerHTML = ghReleases.length
+      ? ghReleases
+          .map(
+            (rel) => `
+            <div class="panel" style="margin-bottom:12px;background:var(--bg-elevated);">
+              <div class="panel-header" style="margin-bottom:10px;">
+                <div>
+                  <strong>${esc(rel.name || rel.tag_name)}</strong>
+                  <span class="badge badge-ok" style="margin-inline-start:6px;">${esc(rel.tag_name)}</span>
+                  <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">${fmtDate(rel.published_at)}</div>
+                </div>
+                <a class="btn btn-sm" href="${esc(rel.html_url)}" target="_blank" rel="noopener noreferrer">مشاهده در گیت‌هاب</a>
+              </div>
+              ${
+                rel.assets && rel.assets.length
+                  ? `<div class="table-wrap"><table>
+                      <thead><tr><th>فایل</th><th>حجم</th><th>تعداد دانلود</th><th>دریافت</th></tr></thead>
+                      <tbody>
+                        ${rel.assets
+                          .map(
+                            (a) => `
+                            <tr>
+                              <td><strong class="bidi-ltr">${esc(a.name)}</strong></td>
+                              <td>${esc(a.size_label)}</td>
+                              <td>${Number(a.download_count || 0)}</td>
+                              <td><a class="btn btn-sm btn-primary" href="${esc(a.browser_download_url)}" target="_blank" rel="noopener noreferrer">${t("releases_download_btn")}</a></td>
+                            </tr>`
+                          )
+                          .join("")}
+                      </tbody>
+                    </table></div>`
+                  : `<div class="empty-state">فایلی ضمیمه نشده است.</div>`
+              }
+            </div>`
+          )
+          .join("")
+      : `<div class="empty-state">${gh.status === "offline" ? "دسترسی به API گیت‌هاب موقتاً برقرار نشد." : "هنوز Release ای در گیت‌هاب ثبت نشده است."}</div>`;
+  } catch (e) {
+    localWrap.innerHTML = `<div class="alert alert-danger">${esc(e.message)}</div>`;
+  }
+}
+
+async function handleBuildReleases() {
+  const btn = document.getElementById("releasesBuildBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/releases/build", { method: "POST" });
+    toast(res.message || "بسته‌های Release ساخته شدند.");
+    await loadReleasesView(false);
+  } catch (e) {
+    toast(e.message, "err");
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
