@@ -184,7 +184,7 @@
                 <h2 class="panel-title" data-i18n="panel_drives_status">وضعیت درایوها</h2>
                 <div class="btn-row">
                   <button type="button" class="btn btn-sm btn-primary" id="dashAddDriveBtn" data-i18n="add_drive_btn">+ افزودن درایو</button>
-                  <button type="button" class="btn btn-sm" data-goto="folders" data-i18n="folders_add_btn">+ افزودن پوشه</button>
+                  <button type="button" class="btn btn-sm" id="dashAddFolderBtn" data-i18n="folders_add_btn">+ افزودن پوشه</button>
                   <button class="btn btn-sm" data-goto="drives" data-i18n="panel_manage_drives">مدیریت درایوها</button>
                 </div>
               </div>
@@ -255,6 +255,7 @@
                 <p class="panel-desc" data-i18n="drives_connected_desc">یک درایو، چند درایو یا همه را انتخاب کنید و وضعیت هرکدام را جداگانه ببینید.</p>
               </div>
               <div class="btn-row">
+                <button type="button" class="btn btn-primary" id="drivesPickThisPcBtn" data-i18n="drives_pick_this_pc">📂 باز کردن This PC (درایو / پوشه)</button>
                 <button class="btn" id="refreshDrivesBtn" data-i18n="refresh">به‌روزرسانی</button>
                 <button class="btn" id="restoreDrivesBtn" data-i18n="restore_defaults">بازگردانی پیش‌فرض</button>
                 <button class="btn" id="selectAllDrivesBtn" data-i18n="select_all">انتخاب همه</button>
@@ -271,6 +272,7 @@
                 <h2 class="panel-title" data-i18n="drives_add_title">افزودن درایو یا مسیر جدید</h2>
                 <p class="panel-desc" data-i18n="drives_add_desc">فقط حرف درایو (مثل G:) یا مسیر کامل (مثل G:\Anime) را وارد کنید. می‌توانید هر درایو دلخواه را از جدول بالا حذف یا کم کنید.</p>
               </div>
+              <button type="button" class="btn" id="drivesFormPickBtn" data-i18n="pick_this_pc">انتخاب از This PC</button>
             </div>
             <div class="chip-row" style="margin-top:0;margin-bottom:12px;">
               <span style="font-size:11.5px;color:var(--text-muted);align-self:center;" data-i18n="drives_quick_pick">انتخاب سریع حرف درایو:</span>
@@ -328,6 +330,7 @@
                 <h2 class="panel-title" data-i18n="folders_add_title">افزودن پوشه جدید به آرشیو</h2>
                 <p class="panel-desc" data-i18n="folders_add_desc">مسیر هر پوشه دلخواه را وارد کنید، آن را به اثر موجود وصل کنید یا اثر جدید بسازید و در صورت نیاز بازه قسمت‌ها را ثبت نمایید.</p>
               </div>
+              <button type="button" class="btn btn-primary" id="folderAddPickThisPcBtn" data-i18n="folders_pick_this_pc">📂 انتخاب پوشه از This PC</button>
             </div>
             <div class="form-row">
               <div class="field" style="flex:2;min-width:220px;">
@@ -335,6 +338,7 @@
                 <div class="input-tool-group">
                   <input type="text" id="folderAddPath" class="ltr" placeholder="D:\Anime\Solo Leveling S2">
                   <div class="input-tools-end">
+                    <button type="button" class="tool-icon-btn" id="folderPathPickBtn" data-i18n="pick_this_pc">انتخاب از This PC</button>
                     <button type="button" class="tool-icon-btn" data-paste-target="folderAddPath" data-i18n="paste">پیست</button>
                     <button type="button" class="tool-icon-btn" data-copy-source="folderAddPath" data-i18n="copy">کپی</button>
                   </div>
@@ -398,7 +402,10 @@
                 <h2 class="panel-title" data-i18n="folders_link_title">وصل کردن چند پوشه برای تنظیم قسمت‌ها</h2>
                 <p class="panel-desc" data-i18n="folders_link_desc">دو یا چند پوشه را از جدول پایین تیک بزنید تا به یک اثر واحد متصل شوند و شماره‌گذاری فصل و قسمت‌ها به‌صورت خودکار یا دستی تنظیم شود.</p>
               </div>
-              <span class="badge badge-info" id="folderLinkSelectedBadge">0 پوشه انتخاب‌شده</span>
+              <div class="btn-row">
+                <button type="button" class="btn btn-primary" id="folderLinkPickThisPcBtn" data-i18n="folders_link_pick_btn">📂 افزودن و وصل کردن پوشه از This PC</button>
+                <span class="badge badge-info" id="folderLinkSelectedBadge">0 پوشه انتخاب‌شده</span>
+              </div>
             </div>
 
             <div class="form-row">
@@ -565,6 +572,7 @@
                 <div class="input-tool-group">
                   <input type="text" id="incomingFolderInput" class="ltr" placeholder="مثلاً D:\Downloads">
                   <div class="input-tools-end">
+                    <button type="button" class="tool-icon-btn" id="incomingPickBtn" data-i18n="pick_this_pc">انتخاب از This PC</button>
                     <button type="button" class="tool-icon-btn" data-paste-target="incomingFolderInput">پیست</button>
                     <button type="button" class="tool-icon-btn" data-copy-source="incomingFolderInput">کپی</button>
                   </div>
@@ -575,6 +583,7 @@
                 <div class="input-tool-group">
                   <input type="text" id="incomingTargetRoot" class="ltr" placeholder="مثلاً D:\Anime">
                   <div class="input-tools-end">
+                    <button type="button" class="tool-icon-btn" id="incomingTargetPickBtn" data-i18n="pick_this_pc">انتخاب از This PC</button>
                     <button type="button" class="tool-icon-btn" data-paste-target="incomingTargetRoot">پیست</button>
                     <button type="button" class="tool-icon-btn" data-copy-source="incomingTargetRoot">کپی</button>
                   </div>
@@ -764,6 +773,7 @@
                   <div class="input-tool-group">
                     <input type="text" id="set-incoming_folder" class="ltr">
                     <div class="input-tools-end">
+                      <button type="button" class="tool-icon-btn" id="settingsIncomingPickBtn" data-i18n="pick_this_pc">انتخاب از This PC</button>
                       <button type="button" class="tool-icon-btn" data-paste-target="set-incoming_folder" data-i18n="paste">پیست</button>
                       <button type="button" class="tool-icon-btn" data-copy-source="set-incoming_folder" data-i18n="copy">کپی</button>
                     </div>
@@ -996,6 +1006,7 @@
   </div>
 
   <div class="toast-container" id="toastContainer"></div>
+  <input type="file" id="hiddenDirPickerInput" webkitdirectory directory multiple style="display:none;">
 
   <script src="/static/js/i18n.js"></script>
   <script src="/static/js/app.js"></script>

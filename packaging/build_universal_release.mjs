@@ -143,6 +143,9 @@ fs.copyFileSync(serverBundlePath, path.join(STAGE_DIR, 'server.cjs'));
 fs.copyFileSync(path.join(ROOT, 'packaging', 'desktop_launcher.cjs'), path.join(STAGE_DIR, 'desktop_launcher.cjs'));
 copyRecursive(path.join(ROOT, 'browser_ui'), path.join(STAGE_DIR, 'browser_ui'));
 copyRecursive(path.join(ROOT, 'public', 'assets'), path.join(STAGE_DIR, 'public', 'assets'));
+if (fs.existsSync(path.join(ROOT, 'installer', 'app.ico'))) {
+  fs.copyFileSync(path.join(ROOT, 'installer', 'app.ico'), path.join(STAGE_DIR, 'app.ico'));
+}
 
 for (const docFile of ['LICENSE', 'README.md', 'GUIDE_FA.md', 'CHANGELOG.md']) {
   const srcDoc = path.join(ROOT, docFile);

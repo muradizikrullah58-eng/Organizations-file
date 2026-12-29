@@ -20,11 +20,11 @@ New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 New-Item -ItemType Directory -Force -Path $PortableDir | Out-Null
 New-Item -ItemType Directory -Force -Path $StandaloneDir | Out-Null
 
-# Optional conversion of app PNG icon into 256x256 PNG-in-ICO for EXE & Installer
+# Use committed multi-resolution app.ico (256..16px) or fall back to converting icon PNG
 $SourcePng = Join-Path $Root "public\assets\aistudio\icon_5afc355e.png"
 $IconPath = Join-Path $Root "installer\app.ico"
-$HasIcon = $false
-if (Test-Path $SourcePng) {
+$HasIcon = Test-Path $IconPath
+if (-not $HasIcon -and (Test-Path $SourcePng)) {
   try {
     Add-Type -AssemblyName System.Drawing
     $img = [System.Drawing.Image]::FromFile($SourcePng)
@@ -70,6 +70,7 @@ Copy-Item (Join-Path $Root "packaging\desktop_launcher.cjs") (Join-Path $Portabl
 Copy-Item -Recurse (Join-Path $Root "browser_ui") (Join-Path $PortableDir "browser_ui")
 New-Item -ItemType Directory -Force -Path (Join-Path $PortableDir "public") | Out-Null
 Copy-Item -Recurse (Join-Path $Root "public\assets") (Join-Path $PortableDir "public\assets")
+if ($HasIcon) { Copy-Item $IconPath (Join-Path $PortableDir "app.ico") }
 foreach ($doc in @("LICENSE", "README.md", "GUIDE_FA.md", "CHANGELOG.md")) {
   $docPath = Join-Path $Root $doc
   if (Test-Path $docPath) { Copy-Item $docPath (Join-Path $PortableDir $doc) }
@@ -212,10 +213,7 @@ $Iscc = @(
 ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 
 if ($Iscc) {
-  $IssArgs = @()
-  if ($HasIcon) { $IssArgs += "/DAppIcon=$IconPath" }
-  $IssArgs += (Join-Path $Root "installer\setup.iss")
-  & $Iscc @IssArgs
+  & $Iscc (Join-Path $Root "installer\setup.iss")
   $SetupExe = Join-Path $ReleaseDir "SmartMediaArchiveManager-Setup.exe"
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path $SetupExe)) {
     throw "Inno Setup failed (exit $LASTEXITCODE) without producing $SetupExe"

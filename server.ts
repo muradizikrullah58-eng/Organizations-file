@@ -14,6 +14,11 @@ import {
 import { APP_NAME, APP_VERSION, MEDIA_TYPES } from './server/config.ts';
 import { analyzeEpisodesForItem } from './server/episodes.ts';
 import { compactKey, parseMediaName } from './server/metadata.ts';
+import {
+  inspectDirectoryOnDisk,
+  isNativePickerAvailable,
+  openNativeThisPcDialog,
+} from './server/picker.ts';
 import { searchPosterCandidates } from './server/posters.ts';
 import {
   GITHUB_ACTIONS_URL,
@@ -25,7 +30,7 @@ import {
   resolveSafeReleaseFile,
   scanLocalReleases,
 } from './server/releases.ts';
-import { ArchiveStore, type OrganizerPlanItem } from './server/store.ts';
+import { ArchiveStore, type OrganizerPlanItem, type PickedFileInput } from './server/store.ts';
 
 const candidateRoots = [
   process.env.SMAM_ROOT || '',
@@ -92,6 +97,32 @@ app.post('/api/drives/custom', (req: Request, res: Response) => {
   try {
     const drive = store.addCustomDrive(req.body || {});
     res.json({ drive });
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.post('/api/drives/import-picked', (req: Request, res: Response) => {
+  try {
+    const folderPath = String(req.body?.folder_path || '').trim();
+    let files: PickedFileInput[] = Array.isArray(req.body?.files) ? req.body.files : [];
+    let inferredName = String(req.body?.display_name || '').trim();
+    let mediaHint = String(req.body?.media_hint || '').trim();
+    if (!files.length && folderPath && fs.existsSync(folderPath)) {
+      const inspected = inspectDirectoryOnDisk(folderPath);
+      files = inspected.files;
+      if (!inferredName && !inspected.is_drive_root) inferredName = inspected.folder_name;
+      if (!mediaHint) mediaHint = inspected.media_type_hint;
+    }
+    const result = store.importPickedDrive({
+      folder_path: folderPath,
+      label: req.body?.label ? String(req.body.label) : undefined,
+      display_name: inferredName || undefined,
+      media_hint: mediaHint || undefined,
+      total_gb: req.body?.total_gb ? Number(req.body.total_gb) : undefined,
+      files,
+    });
+    res.json(result);
   } catch (err) {
     res.status(400).json({ detail: (err as Error).message });
   }
@@ -166,6 +197,43 @@ app.get('/api/folders', (_req: Request, res: Response) => {
 app.post('/api/folders', (req: Request, res: Response) => {
   try {
     res.json(store.addCustomFolder(req.body || {}));
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.post('/api/folders/import-picked', (req: Request, res: Response) => {
+  try {
+    const folderPath = String(req.body?.folder_path || '').trim();
+    let files: PickedFileInput[] = Array.isArray(req.body?.files) ? req.body.files : [];
+    let inspectedTitleEn = String(req.body?.title_en || '').trim();
+    let inspectedTitleFa = String(req.body?.title_fa || '').trim();
+    let mediaType = String(req.body?.media_type || '').trim();
+    let folderName = String(req.body?.folder_name || '').trim();
+    if (!files.length && folderPath && fs.existsSync(folderPath)) {
+      const inspected = inspectDirectoryOnDisk(folderPath);
+      files = inspected.files;
+      if (!folderName) folderName = inspected.folder_name;
+      if (!inspectedTitleEn) inspectedTitleEn = inspected.inferred_title_en;
+      if (!inspectedTitleFa) inspectedTitleFa = inspected.inferred_title_fa;
+      if (!mediaType) mediaType = inspected.media_type_hint;
+    }
+    const result = store.importPickedFolder({
+      folder_path: folderPath,
+      drive_id: req.body?.drive_id ? Number(req.body.drive_id) : null,
+      drive_label: req.body?.drive_label ? String(req.body.drive_label) : undefined,
+      folder_name: folderName || undefined,
+      attach_media_id: req.body?.attach_media_id ? Number(req.body.attach_media_id) : null,
+      title_en: inspectedTitleEn || undefined,
+      title_fa: inspectedTitleFa || undefined,
+      media_type: mediaType || undefined,
+      year: req.body?.year ? Number(req.body.year) : null,
+      season: req.body?.season ? Number(req.body.season) : null,
+      quality: req.body?.quality ? String(req.body.quality) : undefined,
+      notes: req.body?.notes ? String(req.body.notes) : undefined,
+      files,
+    });
+    res.json(result);
   } catch (err) {
     res.status(400).json({ detail: (err as Error).message });
   }
@@ -472,6 +540,22 @@ app.post('/api/parse-test', (req: Request, res: Response) => {
   const name = String(req.body?.name || '');
   const isFile = req.body?.is_file !== false;
   res.json(parseMediaName(name, isFile));
+});
+
+// --- System Capabilities & This PC Picker ---
+app.get('/api/system/capabilities', (_req: Request, res: Response) => {
+  res.json({
+    native_picker_available: isNativePickerAvailable(),
+    platform: process.platform,
+  });
+});
+
+app.post('/api/system/pick-folder', async (req: Request, res: Response) => {
+  const title = typeof req.body?.title === 'string' && req.body.title.trim()
+    ? req.body.title.trim()
+    : 'انتخاب درایو یا پوشه از This PC';
+  const result = await openNativeThisPcDialog(title);
+  res.json(result);
 });
 
 // --- File Explorer (web environment notice) ---

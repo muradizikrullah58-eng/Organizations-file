@@ -176,6 +176,10 @@
       releases_github_desc: "نمایش زنده فایل‌های Setup.exe، EXE مستقل و Portable منتشرشده در مخزن گیت‌هاب شما.",
       releases_download_btn: "دانلود مستقیم",
       releases_open_github: "باز کردن GitHub Releases",
+      pick_this_pc: "انتخاب از This PC",
+      drives_pick_this_pc: "📂 باز کردن This PC (درایو / پوشه)",
+      folders_pick_this_pc: "📂 انتخاب پوشه از This PC",
+      folders_link_pick_btn: "📂 افزودن و وصل کردن پوشه از This PC",
     },
     en: {
       app_title: "Smart Media Archive Manager",
@@ -340,6 +344,10 @@
       releases_github_desc: "Live Setup.exe, Standalone EXE, and Portable ZIP packages published on your GitHub repository.",
       releases_download_btn: "Download",
       releases_open_github: "Open GitHub Releases",
+      pick_this_pc: "Browse This PC",
+      drives_pick_this_pc: "📂 Open This PC (Drive / Folder)",
+      folders_pick_this_pc: "📂 Pick Folder from This PC",
+      folders_link_pick_btn: "📂 Add & Connect Folder from This PC",
     },
     tr: {
       app_title: "Akıllı Medya Arşiv Yöneticisi",
@@ -504,6 +512,10 @@
       releases_github_desc: "GitHub deponuzda yayınlanan Setup.exe ve taşınabilir paketler.",
       releases_download_btn: "İndir",
       releases_open_github: "GitHub Releases'ı Aç",
+      pick_this_pc: "Bu Bilgisayardan Seç",
+      drives_pick_this_pc: "📂 Bu Bilgisayarı Aç (Sürücü / Klasör)",
+      folders_pick_this_pc: "📂 Bu Bilgisayardan Klasör Seç",
+      folders_link_pick_btn: "📂 Bu Bilgisayardan Ekle ve Bağla",
     },
     ar: {
       app_title: "مدير الأرشيف الإعلامي الذكي",
@@ -668,6 +680,10 @@
       releases_github_desc: "ملفات Setup.exe والنسخ المحمولة المنشورة مباشرة على مستودع GitHub.",
       releases_download_btn: "تنزيل",
       releases_open_github: "فتح GitHub Releases",
+      pick_this_pc: "تصفح هذا الكمبيوتر",
+      drives_pick_this_pc: "📂 فتح This PC (قرص / مجلد)",
+      folders_pick_this_pc: "📂 اختيار مجلد من This PC",
+      folders_link_pick_btn: "📂 إضافة وربط مجلد من This PC",
     },
     es: {
       app_title: "Gestor Inteligente de Archivos Multimedia",
@@ -832,6 +848,10 @@
       releases_github_desc: "Instaladores Setup.exe y paquetes portables publicados en tu repositorio de GitHub.",
       releases_download_btn: "Descargar",
       releases_open_github: "Abrir GitHub Releases",
+      pick_this_pc: "Elegir en Este Equipo",
+      drives_pick_this_pc: "📂 Abrir Este Equipo (Unidad / Carpeta)",
+      folders_pick_this_pc: "📂 Elegir Carpeta en Este Equipo",
+      folders_link_pick_btn: "📂 Añadir y Conectar desde Este Equipo",
     },
     fr: {
       app_title: "Gestionnaire d'Archives Média Intelligent",
@@ -996,6 +1016,10 @@
       releases_github_desc: "Installateurs Setup.exe et paquets portables publiés sur votre dépôt GitHub.",
       releases_download_btn: "Télécharger",
       releases_open_github: "Ouvrir GitHub Releases",
+      pick_this_pc: "Parcourir Ce PC",
+      drives_pick_this_pc: "📂 Ouvrir Ce PC (Disque / Dossier)",
+      folders_pick_this_pc: "📂 Choisir un Dossier sur Ce PC",
+      folders_link_pick_btn: "📂 Ajouter et Relier depuis Ce PC",
     },
     de: {
       app_title: "Intelligenter Medienarchiv-Manager",
@@ -1160,6 +1184,10 @@
       releases_github_desc: "Veröffentlichte Setup.exe- und Portable-Pakete auf Ihrem GitHub-Repository.",
       releases_download_btn: "Herunterladen",
       releases_open_github: "GitHub Releases öffnen",
+      pick_this_pc: "Dieser PC durchsuchen",
+      drives_pick_this_pc: "📂 Dieser PC öffnen (Laufwerk / Ordner)",
+      folders_pick_this_pc: "📂 Ordner von Dieser PC wählen",
+      folders_link_pick_btn: "📂 Von Dieser PC hinzufügen & verknüpfen",
     },
     ru: {
       app_title: "Умный Менеджер Медиа-Архива",
@@ -1324,6 +1352,10 @@
       releases_github_desc: "Установщики Setup.exe, EXE и портативные сборки в вашем репозитории GitHub.",
       releases_download_btn: "Скачать",
       releases_open_github: "Открыть GitHub Releases",
+      pick_this_pc: "Выбрать на этом ПК",
+      drives_pick_this_pc: "📂 Открыть Этот компьютер (Диск / Папка)",
+      folders_pick_this_pc: "📂 Выбрать папку на этом ПК",
+      folders_link_pick_btn: "📂 Добавить и связать папку с ПК",
     },
     ja: {
       app_title: "スマートメディアアーカイブ管理",
@@ -1488,6 +1520,10 @@
       releases_github_desc: "GitHubリポジトリに公開されたSetup.exeやポータブル版の一覧です。",
       releases_download_btn: "ダウンロード",
       releases_open_github: "GitHub Releases を開く",
+      pick_this_pc: "PC から選択",
+      drives_pick_this_pc: "📂 PC を開く (ドライブ / フォルダ)",
+      folders_pick_this_pc: "📂 PC からフォルダを選択",
+      folders_link_pick_btn: "📂 PC から追加して連結",
     },
   };
 

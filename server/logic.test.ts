@@ -17,6 +17,12 @@ import {
   resolveSafeReleaseFile,
   scanLocalReleases,
 } from './releases';
+import {
+  buildWindowsThisPcPowerShellCommand,
+  extractDriveLabel,
+  inspectDirectoryOnDisk,
+  isDriveRootPath,
+} from './picker';
 
 test('normalizePersian converts Persian digits and Arabic letters', () => {
   assert.equal(normalizePersian('فصل ۲ قسمت ۱۲ ي ك'), 'فصل 2 قسمت 12 ی ک');
@@ -304,6 +310,79 @@ test('Releases module classifies artifacts, formats sizes, blocks path traversal
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('This PC picker helpers detect drives, build Windows MyComputer PowerShell command, and inspect disk folders', () => {
+  assert.equal(isDriveRootPath('G:\\'), true);
+  assert.equal(isDriveRootPath('h:'), true);
+  assert.equal(isDriveRootPath('G:\\Anime\\Solo Leveling'), false);
+  assert.equal(extractDriveLabel('h:\\Series'), 'H:');
+
+  const ps = buildWindowsThisPcPowerShellCommand('Select Archive');
+  assert.ok(ps.includes('FolderBrowserDialog'));
+  assert.ok(ps.includes('MyComputer'));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'Solo.Leveling.S02-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'Solo.Leveling.S02E01.1080p.mkv'), 'ep1');
+    fs.writeFileSync(path.join(tmpDir, 'Solo.Leveling.S02E02.1080p.mkv'), 'ep2');
+    fs.writeFileSync(path.join(tmpDir, 'readme.txt'), 'ignore-me');
+
+    const info = inspectDirectoryOnDisk(tmpDir);
+    assert.equal(info.file_count, 2);
+    assert.equal(info.files[0].name, 'Solo.Leveling.S02E01.1080p.mkv');
+    assert.equal(info.is_drive_root, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ArchiveStore imports picked drives and folders with real files and links them for episode alignment', () => {
+  const store = new ArchiveStore();
+
+  const drvRes = store.importPickedDrive({
+    folder_path: 'H:\\',
+    display_name: 'External Anime H',
+    files: [
+      { name: 'Sakamoto.Days.S01E01.1080p.mkv', size_bytes: 500_000_000, relative_path: 'Anime/Sakamoto Days/Sakamoto.Days.S01E01.1080p.mkv' },
+      { name: 'Sakamoto.Days.S01E02.1080p.mkv', size_bytes: 510_000_000, relative_path: 'Anime/Sakamoto Days/Sakamoto.Days.S01E02.1080p.mkv' },
+    ],
+  });
+  assert.equal(drvRes.created, true);
+  assert.equal(drvRes.drive.label, 'H:');
+  assert.equal(drvRes.files_added, 2);
+
+  // Re-importing same drive updates/keeps cleanly without throwing
+  const drvRepeat = store.importPickedDrive({ folder_path: 'H:\\' });
+  assert.equal(drvRepeat.created, false);
+
+  const p1 = store.importPickedFolder({
+    folder_path: 'I:\\Anime\\Dandadan Part 1',
+    files: [
+      { name: 'Dandadan.S01E01.1080p.mkv', size_bytes: 400_000_000 },
+      { name: 'Dandadan.S01E02.1080p.mkv', size_bytes: 400_000_000 },
+    ],
+  });
+  const p2 = store.importPickedFolder({
+    folder_path: 'J:\\Downloads\\Dandadan Part 2',
+    files: [
+      { name: 'Dandadan.S01E01.1080p.mkv', size_bytes: 400_000_000 },
+      { name: 'Dandadan.S01E02.1080p.mkv', size_bytes: 400_000_000 },
+    ],
+  });
+
+  assert.equal(p1.files_added, 2);
+  assert.equal(p2.files_added, 2);
+  assert.ok(store.drives.some((d) => d.label === 'I:'));
+  assert.ok(store.drives.some((d) => d.label === 'J:'));
+
+  const linked = store.linkAndAlignFolders({
+    folder_paths: [p1.folder!.folder_path, p2.folder!.folder_path],
+    unified_title_en: 'Dandadan',
+    mode: 'auto_sequence',
+  });
+  assert.equal(linked.connected_folders, 2);
+  assert.deepEqual(linked.episode_analysis.seasons[0].present_ranges, ['1-4']);
 });
 
 

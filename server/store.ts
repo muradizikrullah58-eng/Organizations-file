@@ -1,5 +1,14 @@
 import { DEFAULT_TELEGRAM_CHANNELS, extractTelegramHandles } from './anime_all.ts';
-import { BUILTIN_ALIAS_GROUPS, DEFAULT_SETTINGS } from './config.ts';
+import {
+  ARCHIVE_EXTENSIONS,
+  AUDIO_EXTENSIONS,
+  BOOK_EXTENSIONS,
+  BUILTIN_ALIAS_GROUPS,
+  DEFAULT_SETTINGS,
+  GAME_EXTENSIONS,
+  SUBTITLE_EXTENSIONS,
+  VIDEO_EXTENSIONS,
+} from './config.ts';
 import { analyzeEpisodesForItem, compressRanges, type EpisodeFileRow, type MediaItemSummary } from './episodes.ts';
 import {
   compactKey,
@@ -8,6 +17,15 @@ import {
   parseMediaName,
   scoreCandidate,
 } from './metadata.ts';
+
+const INDEXABLE_MEDIA_EXTS = new Set([
+  ...VIDEO_EXTENSIONS,
+  ...SUBTITLE_EXTENSIONS,
+  ...ARCHIVE_EXTENSIONS,
+  ...BOOK_EXTENSIONS,
+  ...AUDIO_EXTENSIONS,
+  ...GAME_EXTENSIONS,
+]);
 
 export interface DriveRecord {
   id: number;
@@ -116,6 +134,12 @@ export interface FolderLinkRule {
   folder_path: string;
   target_season?: number | null;
   episode_offset?: number;
+}
+
+export interface PickedFileInput {
+  name: string;
+  size_bytes?: number;
+  relative_path?: string;
 }
 
 const GB = 1024 * 1024 * 1024;
@@ -2328,6 +2352,276 @@ export class ArchiveStore {
       updated_files: updatedFiles,
       adjustments: plan.folderAdjustments,
       episode_analysis: analysis,
+    };
+  }
+
+  private resolveOrCreateDriveForPath(
+    cleanPath: string,
+    driveId?: number | null,
+    driveLabelHint?: string,
+  ): DriveRecord {
+    if (driveId) {
+      const byId = this.drives.find((d) => d.id === Number(driveId));
+      if (byId) return byId;
+    }
+    const letterMatch = cleanPath.match(/^([a-zA-Z]):/);
+    const lbl = letterMatch
+      ? `${letterMatch[1].toUpperCase()}:`
+      : driveLabelHint?.trim() || (cleanPath.startsWith('/') ? 'SYS:' : '');
+    if (lbl) {
+      const byLabel = this.drives.find((d) => d.label.toLowerCase() === lbl.toLowerCase());
+      if (byLabel) return byLabel;
+      const driveRootPath = /^[a-zA-Z]:$/.test(lbl) ? `${lbl}\\` : cleanPath;
+      return this.addCustomDrive({ path: driveRootPath, label: lbl, select: true });
+    }
+    return this.drives[0] || this.addCustomDrive({ path: 'D:\\', label: 'D:', select: true });
+  }
+
+  importPickedDrive(opts: {
+    folder_path: string;
+    label?: string;
+    display_name?: string;
+    media_hint?: string;
+    total_gb?: number;
+    files?: PickedFileInput[];
+  }) {
+    const rawPath = String(opts.folder_path || '').trim();
+    if (!rawPath) throw new Error('مسیر درایو یا پوشه الزامی است.');
+
+    let cleanPath = rawPath;
+    if (/^[a-zA-Z]:?[\\/]?$/.test(rawPath)) {
+      cleanPath = `${rawPath[0].toUpperCase()}:\\`;
+    } else {
+      cleanPath = rawPath.replace(/[\\/]+$/, '') || rawPath;
+    }
+
+    const norm = (p: string) => p.replace(/[\\/]+$/, '').toLowerCase();
+    let drive = this.drives.find((d) => norm(d.path) === norm(cleanPath));
+    let created = false;
+    if (!drive) {
+      drive = this.addCustomDrive({
+        path: cleanPath,
+        label: opts.label,
+        display_name: opts.display_name,
+        media_hint: opts.media_hint,
+        total_gb: opts.total_gb,
+        select: true,
+      });
+      created = true;
+    } else {
+      drive.is_selected = true;
+      if (opts.display_name?.trim()) drive.display_name = opts.display_name.trim();
+      if (opts.media_hint !== undefined) drive.media_hint = opts.media_hint;
+    }
+
+    let filesAdded = 0;
+    const rawFiles = Array.isArray(opts.files) ? opts.files : [];
+    if (rawFiles.length > 0) {
+      // Group files by top-level subfolder inside the picked root if present
+      const sep = cleanPath.includes('/') && !cleanPath.includes('\\') ? '/' : '\\';
+      const buckets = new Map<string, PickedFileInput[]>();
+      for (const f of rawFiles.slice(0, 1500)) {
+        const rel = String(f.relative_path || f.name || '').replace(/\\/g, '/');
+        const parts = rel.split('/').filter(Boolean);
+        const subFolder =
+          parts.length >= 2
+            ? `${cleanPath.replace(/[\\/]+$/, '')}${sep}${parts.slice(0, -1).join(sep)}`
+            : cleanPath;
+        if (!buckets.has(subFolder)) buckets.set(subFolder, []);
+        buckets.get(subFolder)!.push(f);
+      }
+      for (const [subPath, subFiles] of buckets) {
+        const res = this.importPickedFolder({
+          folder_path: subPath,
+          drive_id: drive.id,
+          media_type: opts.media_hint || undefined,
+          files: subFiles,
+        });
+        filesAdded += res.files_added;
+      }
+    }
+
+    if (filesAdded > 0) {
+      drive.scan_status = 'completed';
+      drive.last_scan_at = nowIso();
+    }
+    this.recomputeDriveStats();
+    return { drive, created, files_added: filesAdded };
+  }
+
+  importPickedFolder(opts: {
+    folder_path: string;
+    drive_id?: number | null;
+    drive_label?: string;
+    folder_name?: string;
+    attach_media_id?: number | null;
+    title_en?: string;
+    title_fa?: string;
+    media_type?: string;
+    year?: number | null;
+    season?: number | null;
+    quality?: string;
+    notes?: string;
+    files?: PickedFileInput[];
+  }) {
+    let rawPath = String(opts.folder_path || '').trim();
+    if (!rawPath && opts.folder_name) {
+      const baseDrive =
+        opts.drive_id
+          ? this.drives.find((d) => d.id === Number(opts.drive_id))?.label || 'D:'
+          : opts.drive_label?.trim() || 'D:';
+      const prefix = /^[a-zA-Z]:$/.test(baseDrive) ? `${baseDrive}\\` : `${baseDrive.replace(/[\\/]+$/, '')}/`;
+      rawPath = `${prefix}${opts.folder_name.trim()}`;
+    }
+    if (!rawPath) throw new Error('مسیر پوشه الزامی است.');
+
+    const isRootWin = /^[a-zA-Z]:[\\/]?$/.test(rawPath);
+    const cleanPath = isRootWin
+      ? `${rawPath[0].toUpperCase()}:\\`
+      : rawPath.replace(/[\\/]+$/, '') || rawPath;
+    const key = this.normFolderPath(cleanPath);
+
+    const drive = this.resolveOrCreateDriveForPath(cleanPath, opts.drive_id, opts.drive_label);
+    drive.is_selected = true;
+
+    const existingFolder = this.listFolders().find((f) => this.normFolderPath(f.folder_path) === key);
+    const sep = cleanPath.includes('/') && !cleanPath.includes('\\') ? '/' : '\\';
+    const baseName = opts.folder_name?.trim() || cleanPath.split(/[\\/]/).filter(Boolean).pop() || cleanPath;
+
+    let mediaItem: MediaItemSummary | undefined;
+    if (opts.attach_media_id) {
+      mediaItem = this.mediaItems.find((m) => m.id === Number(opts.attach_media_id));
+      if (!mediaItem) {
+        throw new Error('اثر انتخاب‌شده برای اتصال پوشه یافت نشد.');
+      }
+    } else if (existingFolder && existingFolder.media_ids.length > 0) {
+      mediaItem = this.mediaItems.find((m) => m.id === existingFolder.media_ids[0]);
+    }
+
+    if (!mediaItem) {
+      const parsed = parseMediaName(baseName, false, cleanPath);
+      const firstFileName = Array.isArray(opts.files) && opts.files[0]?.name ? opts.files[0].name : '';
+      const parsedFileHint = firstFileName ? parseMediaName(firstFileName, true, cleanPath) : null;
+      const tEn =
+        String(opts.title_en || '').trim() ||
+        parsed.title_en ||
+        parsedFileHint?.title_en ||
+        baseName;
+      const tFa = String(opts.title_fa || '').trim() || parsed.title_fa || parsedFileHint?.title_fa || '';
+      const mType =
+        String(opts.media_type || '').trim() ||
+        parsed.media_type_hint ||
+        parsedFileHint?.media_type_hint ||
+        'anime';
+      const yr = opts.year ? Number(opts.year) : parsed.year || parsedFileHint?.year || null;
+      const newId = this.nextId.media++;
+      mediaItem = {
+        id: newId,
+        canonical_key: compactKey(tEn || tFa || baseName) || `media${newId}`,
+        title_en: tEn,
+        title_fa: tFa,
+        title_latin: tEn,
+        year: yr,
+        media_type: mType,
+        poster_path: '',
+        primary_folder_path: cleanPath,
+        primary_drive_id: drive.id,
+        file_count: 0,
+        seasons: [],
+        qualities: [],
+        has_duplicates: false,
+        completeness_status: 'complete_so_far',
+        user_verified: true,
+        updated_at: nowIso(),
+      };
+      this.mediaItems.push(mediaItem);
+      if (tEn && tFa) {
+        this.addAliasPair(tEn, tFa, newId, 'user', false);
+      }
+    }
+
+    if (!this.customFolders.some((cf) => this.normFolderPath(cf.folder_path) === key)) {
+      this.customFolders.push({
+        folder_path: cleanPath,
+        drive_id: drive.id,
+        drive_label: drive.label,
+        media_item_id: mediaItem.id,
+        media_type: mediaItem.media_type,
+        notes: String(opts.notes || '').trim(),
+        created_at: nowIso(),
+      });
+    }
+
+    const existingFileNames = new Set(
+      this.files
+        .filter((f) => this.normFolderPath(f.folder_path) === key)
+        .map((f) => f.filename.toLowerCase()),
+    );
+
+    const incomingFiles = Array.isArray(opts.files) ? opts.files : [];
+    const fallbackQuality = String(opts.quality || '').trim();
+    const forcedSeason = opts.season && Number(opts.season) > 0 ? Number(opts.season) : null;
+    let filesAdded = 0;
+
+    for (const pf of incomingFiles.slice(0, 1500)) {
+      const fname = String(pf.name || '').trim();
+      if (!fname) continue;
+      const dotIdx = fname.lastIndexOf('.');
+      const ext = dotIdx >= 0 ? fname.slice(dotIdx).toLowerCase() : '';
+      if (ext && !INDEXABLE_MEDIA_EXTS.has(ext)) continue;
+      if (existingFileNames.has(fname.toLowerCase())) continue;
+
+      const parsed = parseMediaName(fname, true, cleanPath);
+      const epNum = parsed.episode ?? parsed.abs_episode;
+      const seasonNum =
+        forcedSeason ?? parsed.season ?? (epNum !== null ? 1 : null);
+      const sizeBytes = Number.isFinite(Number(pf.size_bytes)) && Number(pf.size_bytes) > 0
+        ? Math.round(Number(pf.size_bytes))
+        : 320 * 1024 * 1024;
+      const fullPath = cleanPath.endsWith(sep) ? `${cleanPath}${fname}` : `${cleanPath}${sep}${fname}`;
+
+      this.files.push({
+        id: this.nextId.file++,
+        media_item_id: mediaItem.id,
+        drive_id: drive.id,
+        drive_label: drive.label,
+        folder_path: cleanPath,
+        path: fullPath,
+        filename: fname,
+        extension: ext || '.mkv',
+        size_bytes: sizeBytes,
+        parsed_season: seasonNum,
+        parsed_episode: epNum,
+        parsed_chapter: parsed.chapter,
+        parsed_quality: parsed.quality || fallbackQuality || '',
+        is_duplicate: false,
+        duplicate_group: null,
+      });
+      existingFileNames.add(fname.toLowerCase());
+      filesAdded += 1;
+    }
+
+    drive.scan_status = 'completed';
+    drive.last_scan_at = nowIso();
+    this.recomputeMediaSummary(mediaItem.id);
+    this.recomputeDriveStats();
+
+    const mediaFiles = this.files.filter((f) => f.media_item_id === mediaItem.id);
+    const analysis = analyzeEpisodesForItem(mediaItem, mediaFiles);
+    const folderInfo = this.listFolders().find((f) => this.normFolderPath(f.folder_path) === key);
+
+    this.logActivity(
+      `از This PC اضافه شد: ${cleanPath} (${mediaItem.title_en || mediaItem.title_fa} · ${filesAdded} فایل جدید)`,
+      'action',
+      'folders',
+    );
+
+    return {
+      folder: folderInfo,
+      media_item: mediaItem,
+      files_added: filesAdded,
+      episode_analysis: analysis,
+      already_existed: Boolean(existingFolder),
     };
   }
 }

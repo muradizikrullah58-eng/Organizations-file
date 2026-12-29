@@ -13,6 +13,9 @@ const STATE = {
   folders: [],
   selectedFolders: [],
   folderRules: {},
+  nativePickerAvailable: false,
+  platform: "linux",
+  pendingThisPcTarget: null,
 };
 
 function t(key) {
@@ -418,67 +421,355 @@ function confirmDeleteDrive(drv) {
 }
 
 function openAddDriveModal() {
+  pickFromThisPc("drive");
+}
+
+function normalizeBrowserPathForMode(baseDrive, folderName, manualVal) {
+  const manual = String(manualVal || "").trim();
+  if (manual) return manual;
+  if (!folderName) return `${baseDrive}\\`;
+  return `${baseDrive}\\${folderName}`;
+}
+
+async function applyPickedSelection({ mode, targetInputId, folder_path, folder_name, drive_label, files, media_hint, total_gb, display_name, title_en, title_fa }) {
+  const cleanPath = String(folder_path || "").trim();
+  if (!cleanPath) {
+    toast("لطفاً یک درایو یا پوشه را انتخاب یا وارد کنید.", "warn");
+    return false;
+  }
+
+  if (mode === "input" && targetInputId) {
+    const inp = document.getElementById(targetInputId);
+    if (inp) {
+      inp.value = cleanPath;
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+      inp.focus();
+    }
+    toast(`مسیر انتخاب شد: ${cleanPath}`);
+    return true;
+  }
+
+  if (mode === "drive") {
+    const res = await api("/api/drives/import-picked", {
+      method: "POST",
+      body: JSON.stringify({
+        folder_path: cleanPath,
+        display_name: display_name || undefined,
+        media_hint: media_hint || undefined,
+        total_gb: total_gb || undefined,
+        files: Array.isArray(files) ? files : [],
+      }),
+    });
+    toast(
+      res.files_added
+        ? `درایو ${res.drive.label} (${res.files_added} فایل) اضافه و انتخاب شد.`
+        : `درایو ${res.drive.label} (${res.drive.path}) اضافه و انتخاب شد.`
+    );
+    if (STATE.view === "drives") await loadDrives();
+    else await loadDashboard();
+    return true;
+  }
+
+  // mode === 'folder' or 'link_folder'
+  const attachVal = STATE.view === "folders" ? document.getElementById("folderAddAttachMedia")?.value : "";
+  const mediaTypeSelect = STATE.view === "folders" ? document.getElementById("folderAddType")?.value : "";
+  const res = await api("/api/folders/import-picked", {
+    method: "POST",
+    body: JSON.stringify({
+      folder_path: cleanPath,
+      drive_label: drive_label || undefined,
+      folder_name: folder_name || undefined,
+      attach_media_id: mode === "folder" && attachVal ? Number(attachVal) : null,
+      title_en: title_en || undefined,
+      title_fa: title_fa || undefined,
+      media_type: mediaTypeSelect || undefined,
+      files: Array.isArray(files) ? files : [],
+    }),
+  });
+
+  const addedPath = res.folder?.folder_path || cleanPath;
+  if (mode === "link_folder") {
+    if (!STATE.selectedFolders.includes(addedPath)) {
+      STATE.selectedFolders.push(addedPath);
+    }
+    toast(
+      res.files_added
+        ? `پوشه «${res.media_item?.title_en || addedPath}» (${res.files_added} فایل) اضافه و برای وصل کردن انتخاب شد.`
+        : `پوشه «${addedPath}» به فهرست وصل کردن اضافه شد.`
+    );
+    if (STATE.view !== "folders") {
+      switchView("folders");
+    } else {
+      await loadFoldersView();
+    }
+    if (STATE.selectedFolders.length >= 2) {
+      await runFolderLinkPreview();
+    }
+  } else {
+    toast(
+      res.files_added
+        ? `پوشه «${res.media_item?.title_en || addedPath}» با ${res.files_added} فایل اضافه شد.`
+        : `پوشه «${addedPath}» به آرشیو اضافه شد.`
+    );
+    if (STATE.view === "folders") await loadFoldersView();
+    await loadDashboard();
+  }
+  return true;
+}
+
+async function readDirectoryHandleFiles(dirHandle, maxFiles = 1500) {
+  const collected = [];
+  async function walk(handle, prefix, depth) {
+    if (collected.length >= maxFiles || depth > 2) return;
+    for await (const [name, entry] of handle.entries()) {
+      if (collected.length >= maxFiles) break;
+      const rel = prefix ? `${prefix}/${name}` : name;
+      if (entry.kind === "file") {
+        try {
+          const f = await entry.getFile();
+          collected.push({ name: f.name, size_bytes: f.size, relative_path: rel });
+        } catch {
+          collected.push({ name, size_bytes: 0, relative_path: rel });
+        }
+      } else if (entry.kind === "directory" && depth < 2) {
+        if (name.startsWith(".") || name === "$RECYCLE.BIN") continue;
+        await walk(entry, rel, depth + 1);
+      }
+    }
+  }
+  await walk(dirHandle, "", 0);
+  return collected;
+}
+
+async function pickFromThisPc(mode = "folder", opts = {}) {
+  const titles = {
+    drive: "انتخاب درایو یا پوشه از This PC",
+    folder: "انتخاب پوشه رسانه از This PC",
+    link_folder: "انتخاب پوشه از This PC برای وصل کردن قسمت‌ها",
+    input: "انتخاب مسیر پوشه از This PC",
+  };
+  if (STATE.nativePickerAvailable) {
+    try {
+      const res = await api("/api/system/pick-folder", {
+        method: "POST",
+        body: JSON.stringify({ title: titles[mode] || titles.folder }),
+      });
+      if (res.status === "cancelled") return;
+      if (res.status === "picked" && res.path) {
+        await applyPickedSelection({
+          mode,
+          targetInputId: opts.targetInputId || null,
+          folder_path: res.path,
+          folder_name: res.info?.folder_name,
+          drive_label: res.info?.drive_label,
+          display_name: res.info?.is_drive_root ? undefined : res.info?.folder_name,
+          media_hint: res.info?.media_type_hint,
+          title_en: res.info?.inferred_title_en,
+          title_fa: res.info?.inferred_title_fa,
+          files: res.info?.files || [],
+        });
+        return;
+      }
+    } catch (e) {
+      toast(e.message, "err");
+      return;
+    }
+  }
+  openThisPcBrowserModal(mode, opts);
+}
+
+function openThisPcBrowserModal(mode = "folder", opts = {}) {
+  const driveLetters = ["C:", "D:", "E:", "F:", "G:", "H:", "I:", "J:", "K:", "L:", "M:"];
+  const existingLabels = new Set((STATE.drives || []).map((d) => String(d.label || "").toUpperCase()));
+  const modeTitleMap = {
+    drive: "افزودن درایو یا پوشه از This PC",
+    folder: "افزودن پوشه از This PC",
+    link_folder: "افزودن و وصل کردن پوشه از This PC",
+    input: "انتخاب مسیر پوشه از This PC",
+  };
+  const modalState = {
+    selectedDrive: "G:",
+    pickedFolderName: "",
+    pickedFiles: [],
+  };
+  if (mode !== "drive") modalState.selectedDrive = "D:";
+
+  STATE.pendingThisPcTarget = { mode, opts, modalState };
+
   openModal(
-    "افزودن درایو جدید",
-    `<div class="chip-row" style="margin-top:0;margin-bottom:12px;">
-       <span style="font-size:11.5px;color:var(--text-muted);align-self:center;">انتخاب سریع:</span>
-       ${["C:", "G:", "H:", "I:", "J:", "K:"].map((l) => `<button type="button" class="chip modal-drv-chip" data-letter="${l}"><bdi dir="ltr">${l}\\</bdi></button>`).join("")}
+    modeTitleMap[mode] || "انتخاب از This PC",
+    `<div class="alert alert-ok" style="margin-bottom:12px;">
+       روی <strong>«باز کردن This PC کامپیوتر»</strong> بزنید تا فایل‌منیجر ویندوز/مرورگر باز شود و هر درایو یا پوشه‌ای را که می‌خواهید با تمام فایل‌ها و قسمت‌هایش انتخاب کنید، یا مستقیماً از فهرست درایوها انتخاب نمایید.
      </div>
-     <div style="display:grid;gap:12px;">
-       <div class="field">
-         <label>حرف یا مسیر کامل درایو / پوشه</label>
-         <input type="text" id="modalDrivePath" class="ltr" placeholder="G:\\ یا G:\\Anime">
+     <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+       <button type="button" class="btn btn-primary" id="thisPcSysBrowseBtn" style="flex:1;min-width:220px;">
+         📂 باز کردن پنجره This PC کامپیوتر (انتخاب پوشه)
+       </button>
+     </div>
+     <div id="thisPcPickedPreview" style="display:none;margin-bottom:14px;" class="alert alert-ok"></div>
+     <div style="margin-bottom:12px;">
+       <div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">
+         ${mode === "drive" ? "درایوهای This PC (برای افزودن سریع روی هر درایو بزنید):" : "درایو مقصد / پیش‌فرض در This PC:"}
        </div>
-       <div class="form-row">
+       <div class="chip-row" style="margin-top:0;" id="thisPcDriveChips">
+         ${driveLetters.map((l) => {
+           const active = l === modalState.selectedDrive;
+           const registered = existingLabels.has(l);
+           return `<button type="button" class="chip thispc-drv-chip ${active ? "active" : ""}" data-letter="${l}" style="${active ? "border-color:var(--accent);color:var(--accent);font-weight:700;" : ""}">
+             <bdi dir="ltr">${l}\\</bdi> ${registered ? "✓" : ""}
+           </button>`;
+         }).join("")}
+       </div>
+     </div>
+     <div style="display:grid;gap:10px;">
+       <div class="field">
+         <label>مسیر کامل درایو یا پوشه در This PC</label>
+         <div class="input-tool-group">
+           <input type="text" id="thisPcManualPath" class="ltr" value="${mode === "drive" ? `${modalState.selectedDrive}\\` : ""}" placeholder="${mode === "drive" ? "G:\\ یا H:\\Anime" : "D:\\Anime\\Solo Leveling S2"}">
+           <div class="input-tools-end">
+             <button type="button" class="tool-icon-btn" data-paste-target="thisPcManualPath">${esc(t("paste"))}</button>
+           </div>
+         </div>
+       </div>
+       ${mode === "drive" ? `
+         <div class="form-row">
+           <div class="field">
+             <label>نام نمایشی (اختیاری)</label>
+             <input type="text" id="thisPcDriveName" placeholder="مثلاً هارد اکسترنال انیمه">
+           </div>
+           <div class="field" style="max-width:150px;">
+             <label>ظرفیت (GB، اختیاری)</label>
+             <input type="number" id="thisPcDriveGb" min="1" placeholder="2000">
+           </div>
+         </div>
          <div class="field">
-           <label>نام نمایشی (اختیاری)</label>
-           <input type="text" id="modalDriveName" placeholder="مثلاً هارد اکسترنال انیمه">
+           <label>نوع محتوا</label>
+           <select id="thisPcDriveHint">
+             <option value="">همه انواع</option>
+             <option value="anime">انیمه</option>
+             <option value="donghua">دونگهوا</option>
+             <option value="manhwa">مانهوا</option>
+             <option value="movie">فیلم</option>
+             <option value="tv_series">سریال</option>
+           </select>
          </div>
-         <div class="field" style="max-width:150px;">
-           <label>ظرفیت (GB، اختیاری)</label>
-           <input type="number" id="modalDriveGb" min="1" placeholder="2000">
+       ` : mode !== "input" ? `
+         <div class="form-row">
+           <div class="field">
+             <label>نام انگلیسی اثر (اختیاری - تشخیص خودکار)</label>
+             <input type="text" id="thisPcTitleEn" class="ltr" placeholder="تشخیص خودکار از نام پوشه">
+           </div>
+           <div class="field">
+             <label>نام فارسی (اختیاری)</label>
+             <input type="text" id="thisPcTitleFa" placeholder="اختیاری">
+           </div>
          </div>
-       </div>
-       <div class="field">
-         <label>نوع محتوا</label>
-         <select id="modalDriveHint">
-           <option value="">همه انواع</option>
-           <option value="anime">انیمه</option>
-           <option value="donghua">دونگهوا</option>
-           <option value="manhwa">مانهوا</option>
-           <option value="movie">فیلم</option>
-           <option value="tv_series">سریال</option>
-         </select>
-       </div>
+       ` : ""}
      </div>
      <div class="confirm-modal-actions">
-       <button type="button" class="btn" id="modalDriveCancel">انصراف</button>
-       <button type="button" class="btn btn-primary" id="modalDriveSave">+ افزودن درایو</button>
+       <button type="button" class="btn" id="thisPcCancelBtn">${esc(t("cancel"))}</button>
+       <button type="button" class="btn btn-primary" id="thisPcConfirmAddBtn">
+         ${mode === "link_folder" ? "افزودن و وصل کردن پوشه" : mode === "drive" ? "+ افزودن درایو / مسیر" : mode === "input" ? "انتخاب مسیر" : "+ افزودن پوشه به آرشیو"}
+       </button>
      </div>`
   );
-  document.querySelectorAll(".modal-drv-chip").forEach((c) => {
-    c.addEventListener("click", () => {
-      document.getElementById("modalDrivePath").value = `${c.dataset.letter}\\`;
-      if (!document.getElementById("modalDriveName").value.trim()) {
-        document.getElementById("modalDriveName").value = `درایو ${c.dataset.letter}`;
+
+  const updatePreviewBanner = () => {
+    const prev = document.getElementById("thisPcPickedPreview");
+    if (!prev) return;
+    if (!modalState.pickedFolderName) {
+      prev.style.display = "none";
+      return;
+    }
+    prev.style.display = "block";
+    prev.innerHTML = `
+      <strong>پوشه انتخاب‌شده از کامپیوتر:</strong> <bdi dir="ltr">${esc(modalState.pickedFolderName)}</bdi>
+      — <strong>${modalState.pickedFiles.length}</strong> فایل شناسایی شد.
+      ${modalState.pickedFiles.length ? `<div style="font-size:11.5px;margin-top:4px;opacity:0.9;">نمونه: <bdi dir="ltr">${esc(modalState.pickedFiles.slice(0, 3).map((x) => x.name).join(" ، "))}</bdi></div>` : ""}
+    `;
+  };
+
+  document.querySelectorAll(".thispc-drv-chip").forEach((chip) => {
+    chip.addEventListener("click", async () => {
+      const letter = chip.dataset.letter;
+      modalState.selectedDrive = letter;
+      document.querySelectorAll(".thispc-drv-chip").forEach((c) => {
+        const isOn = c === chip;
+        c.style.borderColor = isOn ? "var(--accent)" : "";
+        c.style.color = isOn ? "var(--accent)" : "";
+        c.style.fontWeight = isOn ? "700" : "";
+      });
+      const pathInp = document.getElementById("thisPcManualPath");
+      if (pathInp) {
+        pathInp.value = modalState.pickedFolderName
+          ? `${letter}\\${modalState.pickedFolderName}`
+          : `${letter}\\`;
+      }
+      if (mode === "drive") {
+        const nameInp = document.getElementById("thisPcDriveName");
+        if (nameInp && !nameInp.value.trim()) nameInp.value = `درایو ${letter}`;
       }
     });
   });
-  document.getElementById("modalDriveCancel").addEventListener("click", closeModal);
-  document.getElementById("modalDriveSave").addEventListener("click", async () => {
+
+  document.getElementById("thisPcSysBrowseBtn")?.addEventListener("click", async () => {
+    const canShowDirPicker = typeof window.showDirectoryPicker === "function" && window.self === window.top;
+    if (canShowDirPicker) {
+      try {
+        const dirHandle = await window.showDirectoryPicker({ mode: "read" });
+        const files = await readDirectoryHandleFiles(dirHandle);
+        modalState.pickedFolderName = dirHandle.name || "SelectedFolder";
+        modalState.pickedFiles = files;
+        const pathInp = document.getElementById("thisPcManualPath");
+        if (pathInp) {
+          pathInp.value = normalizeBrowserPathForMode(modalState.selectedDrive, modalState.pickedFolderName, "");
+        }
+        updatePreviewBanner();
+        return;
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+      }
+    }
+    const hiddenInp = document.getElementById("hiddenDirPickerInput");
+    if (hiddenInp) {
+      hiddenInp.value = "";
+      hiddenInp.click();
+    }
+  });
+
+  STATE.pendingThisPcTarget.onBrowserFilesPicked = (folderName, files) => {
+    modalState.pickedFolderName = folderName;
+    modalState.pickedFiles = files;
+    const pathInp = document.getElementById("thisPcManualPath");
+    if (pathInp) {
+      pathInp.value = normalizeBrowserPathForMode(modalState.selectedDrive, folderName, "");
+    }
+    updatePreviewBanner();
+  };
+
+  document.getElementById("thisPcCancelBtn")?.addEventListener("click", closeModal);
+  document.getElementById("thisPcConfirmAddBtn")?.addEventListener("click", async () => {
     try {
-      const path = document.getElementById("modalDrivePath").value.trim();
-      const display_name = document.getElementById("modalDriveName").value.trim();
-      const total_gb = Number(document.getElementById("modalDriveGb").value) || undefined;
-      const media_hint = document.getElementById("modalDriveHint").value;
-      const res = await api("/api/drives/custom", {
-        method: "POST",
-        body: JSON.stringify({ path, display_name, total_gb, media_hint, select: true }),
+      const manualPath = document.getElementById("thisPcManualPath")?.value.trim() || "";
+      const finalPath = manualPath || (modalState.pickedFolderName ? `${modalState.selectedDrive}\\${modalState.pickedFolderName}` : "");
+      if (!finalPath) {
+        toast("لطفاً یک پوشه از This PC انتخاب یا مسیر آن را وارد کنید.", "warn");
+        return;
+      }
+      const ok = await applyPickedSelection({
+        mode,
+        targetInputId: opts.targetInputId || null,
+        folder_path: finalPath,
+        folder_name: modalState.pickedFolderName || undefined,
+        drive_label: modalState.selectedDrive,
+        display_name: document.getElementById("thisPcDriveName")?.value.trim() || undefined,
+        total_gb: Number(document.getElementById("thisPcDriveGb")?.value) || undefined,
+        media_hint: document.getElementById("thisPcDriveHint")?.value || undefined,
+        title_en: document.getElementById("thisPcTitleEn")?.value.trim() || undefined,
+        title_fa: document.getElementById("thisPcTitleFa")?.value.trim() || undefined,
+        files: modalState.pickedFiles,
       });
-      closeModal();
-      toast(`درایو ${res.drive.label} اضافه و انتخاب شد.`);
-      if (STATE.view === "drives") loadDrives();
-      else loadDashboard();
+      if (ok) closeModal();
     } catch (e) {
       toast(e.message, "err");
     }
@@ -1713,8 +2004,34 @@ function init() {
     });
   });
 
+  // This PC Capabilities & Hidden Directory Input
+  api("/api/system/capabilities")
+    .then((c) => {
+      STATE.nativePickerAvailable = Boolean(c.native_picker_available);
+      STATE.platform = c.platform || "linux";
+    })
+    .catch(() => {});
+
+  document.getElementById("hiddenDirPickerInput")?.addEventListener("change", (e) => {
+    const fileList = Array.from(e.target?.files || []);
+    if (!fileList.length) return;
+    const firstRel = String(fileList[0].webkitRelativePath || fileList[0].name || "");
+    const folderName = firstRel.includes("/") ? firstRel.split("/")[0] : "PickedFolder";
+    const files = fileList.slice(0, 1500).map((f) => ({
+      name: f.name,
+      size_bytes: f.size,
+      relative_path: f.webkitRelativePath || f.name,
+    }));
+    if (STATE.pendingThisPcTarget?.onBrowserFilesPicked) {
+      STATE.pendingThisPcTarget.onBrowserFilesPicked(folderName, files);
+    }
+  });
+
   // Drives actions
-  document.getElementById("dashAddDriveBtn")?.addEventListener("click", openAddDriveModal);
+  document.getElementById("dashAddDriveBtn")?.addEventListener("click", () => pickFromThisPc("drive"));
+  document.getElementById("dashAddFolderBtn")?.addEventListener("click", () => pickFromThisPc("folder"));
+  document.getElementById("drivesPickThisPcBtn")?.addEventListener("click", () => pickFromThisPc("drive"));
+  document.getElementById("drivesFormPickBtn")?.addEventListener("click", () => pickFromThisPc("drive"));
   document.getElementById("refreshDrivesBtn").addEventListener("click", async () => { await api("/api/drives/refresh", { method: "POST" }); loadDrives(); toast("فهرست درایوها به‌روزرسانی شد."); });
   document.getElementById("restoreDrivesBtn")?.addEventListener("click", async () => {
     try {
@@ -1739,11 +2056,16 @@ function init() {
     });
   });
   document.getElementById("addCustomDriveBtn").addEventListener("click", async () => {
+    const rawPath = document.getElementById("customDrivePath").value.trim();
+    if (!rawPath) {
+      pickFromThisPc("drive");
+      return;
+    }
     try {
       const res = await api("/api/drives/custom", {
         method: "POST",
         body: JSON.stringify({
-          path: document.getElementById("customDrivePath").value.trim(),
+          path: rawPath,
           label: document.getElementById("customDriveLabel")?.value.trim() || "",
           display_name: document.getElementById("customDriveName").value.trim(),
           total_gb: Number(document.getElementById("customDriveTotalGb")?.value) || undefined,
@@ -1762,7 +2084,13 @@ function init() {
     }
   });
 
-  // Folders & Multi-Folder Episode Linker
+  // Folders & Multi-Folder Episode Linker (with This PC Picker)
+  document.getElementById("folderAddPickThisPcBtn")?.addEventListener("click", () => pickFromThisPc("folder"));
+  document.getElementById("folderPathPickBtn")?.addEventListener("click", () => pickFromThisPc("input", { targetInputId: "folderAddPath" }));
+  document.getElementById("folderLinkPickThisPcBtn")?.addEventListener("click", () => pickFromThisPc("link_folder"));
+  document.getElementById("incomingPickBtn")?.addEventListener("click", () => pickFromThisPc("input", { targetInputId: "incomingFolderInput" }));
+  document.getElementById("incomingTargetPickBtn")?.addEventListener("click", () => pickFromThisPc("input", { targetInputId: "incomingTargetRoot" }));
+  document.getElementById("settingsIncomingPickBtn")?.addEventListener("click", () => pickFromThisPc("input", { targetInputId: "set-incoming_folder" }));
   document.getElementById("addFolderSubmitBtn")?.addEventListener("click", handleAddFolder);
   document.getElementById("foldersRefreshBtn")?.addEventListener("click", loadFoldersView);
   document.getElementById("foldersClearSelBtn")?.addEventListener("click", () => {
@@ -2283,6 +2611,10 @@ function renderFoldersTable() {
 async function handleAddFolder() {
   try {
     const folder_path = document.getElementById("folderAddPath").value.trim();
+    if (!folder_path) {
+      pickFromThisPc("folder");
+      return;
+    }
     const driveVal = document.getElementById("folderAddDrive").value;
     const attachVal = document.getElementById("folderAddAttachMedia").value;
     const title_en = document.getElementById("folderAddTitleEn").value.trim();
