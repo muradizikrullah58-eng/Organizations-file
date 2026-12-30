@@ -3,10 +3,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { compressRanges, analyzeEpisodesForItem } from './episodes';
-import { normalizePersian, parseMediaName, scoreCandidate } from './metadata';
+import { formatStandardFolderName, normalizePersian, parseMediaName, scoreCandidate } from './metadata';
 import { ArchiveStore } from './store';
 import { checkLocalRequestOrigin } from './security';
+import { saveTelegramVault, loadTelegramVault, clearTelegramVault, getVaultEncryptionMode } from './vault';
+import { buildOrderedSources, isSafePublicHttpUrl, parseLinkWebsText } from './sources';
+import { findLocalPosterInFolder } from './posters';
+import { VideoJobManager, checkFfmpegStatus, renderPreviewFrame } from './ffmpeg';
 import {
   buildCleanDownloadsPlan,
   buildFixNamesPlan,
@@ -327,8 +332,14 @@ test('Secrets (api_hash and tmdb_api_key) never leak into persisted state, logs,
     assert.ok(!backupStr.includes(rawTmdb), 'tmdb_api_key must never appear in backup');
     assert.equal(backup.settings.tmdb_api_key, '[REDACTED]');
 
-    // Reload: api_hash stays memory-only so it is NOT persisted
+    // Reload: api_hash is stored ENCRYPTED inside vault.enc (never plaintext)
+    const vaultPath = path.join(dataDir, 'vault.enc');
+    assert.ok(fs.existsSync(vaultPath), 'encrypted vault.enc must exist');
+    const vaultRaw = fs.readFileSync(vaultPath, 'utf8');
+    assert.ok(!vaultRaw.includes(rawHash), 'vault.enc must NOT contain plaintext api_hash');
     const reloaded = new ArchiveStore({ dataDir });
+    assert.equal(reloaded.getTelegramStatus().api_hash_configured, true);
+    reloaded.clearTelegramConfig();
     assert.equal(reloaded.getTelegramStatus().api_hash_configured, false);
   }));
 
@@ -477,6 +488,14 @@ test('checkLocalRequestOrigin allows loopback and rejects foreign/cross-site ori
       host: '127.0.0.1:3000',
       origin: 'http://evil.example',
       secFetchSite: 'same-origin',
+    }).allowed,
+    false,
+  );
+  // Foreign .run.app origin without same-origin / forwarded host must be rejected
+  assert.equal(
+    checkLocalRequestOrigin({
+      host: '127.0.0.1:3000',
+      origin: 'https://attacker-app.us-west1.run.app',
     }).allowed,
     false,
   );
@@ -759,3 +778,196 @@ test('ArchiveStore imports picked drives and folders with real file metadata and
     assert.equal(linked.connected_folders, 2);
     assert.deepEqual(linked.episode_analysis.seasons[0].present_ranges, ['1-4']);
   }));
+
+test('Enhanced parseMediaName and formatStandardFolderName follow anime_all.py rules', () => {
+  assert.equal(formatStandardFolderName('Solo Leveling', 'سولو لولینگ', 2024), 'Solo Leveling&سولو لولینگ [2024]');
+  assert.equal(formatStandardFolderName('Mob Psycho 100', '', 2016), 'Mob Psycho 100 [2016]');
+
+  const dbl = parseMediaName('Frieren.S01E01-E02.1080p.v2.mkv', true);
+  assert.equal(dbl.episode, 1);
+  assert.equal(dbl.episode_end, 2);
+  assert.equal(dbl.version, 2);
+
+  const ova = parseMediaName('Attack.on.Titan.OVA.03.1080p.mkv', true);
+  assert.equal(ova.special_type, 'ova');
+
+  const mob = parseMediaName('Mob Psycho 100 S02E05 1080p.mkv', true);
+  assert.ok(mob.title_en.includes('100'), `expected 100 preserved in title_en, got ${mob.title_en}`);
+  assert.equal(mob.season, 2);
+  assert.equal(mob.episode, 5);
+
+  const sub = parseMediaName('Solo.Leveling.S01E01.fa.srt', true);
+  assert.equal(sub.is_subtitle, true);
+  const zip = parseMediaName('Solo.Leveling.Ch01-10.zip', true);
+  assert.equal(zip.is_archive_bundle, true);
+});
+
+test('Encrypted Telegram vault saves, loads, and clears without exposing plaintext', () =>
+  withTempEnv(({ dataDir }) => {
+    const secretHash = 'fedcba9876543210fedcba9876543210';
+    saveTelegramVault(dataDir, { api_id: '99887766', api_hash: secretHash, proxy: 'socks5://127.0.0.1:1080', phone: '+93700000000' });
+    const mode = getVaultEncryptionMode(dataDir);
+    assert.ok(mode === 'local_key' || mode === 'dpapi');
+    const raw = fs.readFileSync(path.join(dataDir, 'vault.enc'), 'utf8');
+    assert.ok(!raw.includes(secretHash));
+    assert.ok(!raw.includes('99887766'));
+    const loaded = loadTelegramVault(dataDir);
+    assert.equal(loaded?.api_id, '99887766');
+    assert.equal(loaded?.api_hash, secretHash);
+    clearTelegramVault(dataDir);
+    assert.equal(loadTelegramVault(dataDir), null);
+    assert.equal(getVaultEncryptionMode(dataDir), 'empty');
+  }));
+
+test('sources.ts preserves exact source priority order and blocks SSRF URLs', () => {
+  assert.equal(isSafePublicHttpUrl('https://valamoviez.org'), true);
+  assert.equal(isSafePublicHttpUrl('http://127.0.0.1:8080'), false);
+  assert.equal(isSafePublicHttpUrl('http://169.254.169.254/latest/meta-data/'), false);
+  assert.equal(isSafePublicHttpUrl('http://192.168.1.5'), false);
+
+  const cfg = parseLinkWebsText('https://example.org\nhttp://127.0.0.1:9000\ntmdb_api_key=abc123\n# comment');
+  assert.deepEqual(cfg.sites, ['https://example.org']);
+  assert.equal(cfg.tmdbKey, 'abc123');
+
+  const ordered = buildOrderedSources('https://extra-site.org');
+  assert.deepEqual(ordered, ['telegram', 'https://valamoviez.org', 'https://mymoviz.co', 'https://extra-site.org']);
+});
+
+test('Local poster.jpg inside folder has priority over online poster fallback', () =>
+  withTempEnv(async ({ tmpRoot, dataDir }) => {
+    const showDir = path.join(tmpRoot, 'ShowPoster');
+    writeSizedFile(path.join(showDir, 'ShowPoster.S01E01.1080p.mkv'), 'ep1');
+    const localJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+    fs.writeFileSync(path.join(showDir, 'poster.jpg'), localJpg);
+
+    const found = findLocalPosterInFolder(showDir);
+    assert.ok(found);
+    assert.equal(found.mimeType, 'image/jpeg');
+
+    const store = new ArchiveStore({ dataDir });
+    const drv = store.addCustomDrive({ path: tmpRoot, display_name: 'PosterDrive' });
+    store.startScan([drv.id], 'full');
+    await store.waitForActiveScan();
+
+    const item = store.mediaItems[0];
+    const blob = store.getPosterBlob(item.id);
+    assert.ok(blob);
+    assert.equal(blob.mime, 'image/jpeg');
+    assert.deepEqual(blob.data, localJpg);
+  }));
+
+test('getIndependentDriveCards isolates metrics per drive and sums into all_card', () =>
+  withTempEnv(async ({ tmpRoot, dataDir }) => {
+    const dirA = path.join(tmpRoot, 'DriveA');
+    const dirB = path.join(tmpRoot, 'DriveB');
+    writeSizedFile(path.join(dirA, 'Alpha', 'Alpha.S01E01.1080p.mkv'), 'a1');
+    writeSizedFile(path.join(dirA, 'Alpha', 'Alpha.S01E03.1080p.mkv'), 'a3'); // missing E02
+    writeSizedFile(path.join(dirB, 'Beta', 'Beta.S01E01.1080p.mkv'), 'b1');
+
+    const store = new ArchiveStore({ dataDir });
+    const drvA = store.addCustomDrive({ path: dirA, display_name: 'Disk A' });
+    const drvB = store.addCustomDrive({ path: dirB, display_name: 'Disk B' });
+
+    store.startScan([drvA.id], 'full');
+    await store.waitForActiveScan();
+
+    const snap1 = store.getIndependentDriveCards();
+    const cardA1 = snap1.drives.find((c) => c.id === drvA.id)!;
+    const cardB1 = snap1.drives.find((c) => c.id === drvB.id)!;
+    assert.equal(cardA1.files_count, 2);
+    assert.equal(cardA1.missing_count, 1);
+    assert.equal(cardB1.files_count, 0);
+
+    // Scanning B must not change A's metrics
+    store.startScan([drvB.id], 'full');
+    await store.waitForActiveScan();
+
+    const snap2 = store.getIndependentDriveCards();
+    const cardA2 = snap2.drives.find((c) => c.id === drvA.id)!;
+    const cardB2 = snap2.drives.find((c) => c.id === drvB.id)!;
+    assert.equal(cardA2.files_count, 2);
+    assert.equal(cardA2.missing_count, 1);
+    assert.equal(cardB2.files_count, 1);
+    assert.equal(snap2.all_card.files_count, cardA2.files_count + cardB2.files_count);
+    assert.equal(snap2.all_card.missing_count, cardA2.missing_count + cardB2.missing_count);
+  }));
+
+test('restoreArchiveBackup restores drives/files/settings safely without wiping Telegram vault', () =>
+  withTempEnv(({ dataDir }) => {
+    const store1 = new ArchiveStore({ dataDir });
+    store1.addCustomDrive({ path: 'G:\\', display_name: 'Backup Disk' });
+    store1.settings.incoming_folder = 'D:\\Incoming';
+    store1.saveTelegramConfig({ api_id: '11223344', api_hash: '00112233445566778899aabbccddeeff' });
+    const backup = store1.exportArchiveBackup();
+
+    const dataDir2 = path.join(path.dirname(dataDir), 'data2');
+    fs.mkdirSync(dataDir2, { recursive: true });
+    const store2 = new ArchiveStore({ dataDir: dataDir2 });
+    store2.saveTelegramConfig({ api_id: '55667788', api_hash: 'ffeeddccbbaa99887766554433221100' });
+    const restored = store2.restoreArchiveBackup(backup);
+    assert.equal(restored.drives, 1);
+    assert.equal(store2.settings.incoming_folder, 'D:\\Incoming');
+    assert.equal(store2.getTelegramStatus().api_id_configured, true);
+    assert.equal(store2.getTelegramStatus().api_hash_configured, true);
+  }));
+
+test('FFmpeg engine renders preview PNG and burns Persian SRT + logo without altering original video', () =>
+  withTempEnv(async ({ tmpRoot }) => {
+    const status = await checkFfmpegStatus();
+    if (!status.available) {
+      return; // honestly skip only when FFmpeg is absent
+    }
+
+    const srcVideo = path.join(tmpRoot, 'sample.mp4');
+    const srtFile = path.join(tmpRoot, 'sample.fa.srt');
+    const logoFile = path.join(tmpRoot, 'logo.png');
+
+    execFileSync(status.ffmpeg_path, [
+      '-y', '-f', 'lavfi', '-i', 'color=c=0x1e293b:s=320x180:d=1',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', srcVideo,
+    ], { stdio: 'ignore' });
+    execFileSync(status.ffmpeg_path, [
+      '-y', '-f', 'lavfi', '-i', 'color=c=0xf59e0b:s=32x32:d=1',
+      '-frames:v', '1', logoFile,
+    ], { stdio: 'ignore' });
+    fs.writeFileSync(srtFile, '1\n00:00:00,000 --> 00:00:01,000\nسلام آزمایش زیرنویس\n', 'utf8');
+
+    const origBytes = fs.readFileSync(srcVideo);
+    const png = await renderPreviewFrame({
+      video_path: srcVideo,
+      subtitle_path: status.has_libass ? srtFile : undefined,
+      logo_path: logoFile,
+      logo_position: 'bottom-right',
+      logo_size_pct: 15,
+      logo_opacity: 0.85,
+      preview_seconds: 0.2,
+    });
+    assert.ok(png.length > 100);
+    assert.equal(png[0], 0x89);
+    assert.equal(png[1], 0x50);
+
+    const mgr = new VideoJobManager();
+    const outDir = path.join(tmpRoot, 'out');
+    const job = mgr.enqueue({
+      video_path: srcVideo,
+      subtitle_path: status.has_libass ? srtFile : undefined,
+      logo_path: logoFile,
+      logo_position: 'top-right',
+      output_dir: outDir,
+    });
+
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline) {
+      const sum = mgr.getActiveSummary();
+      const cur = sum.jobs.find((j) => j.id === job.id);
+      if (cur && (cur.status === 'completed' || cur.status === 'failed' || cur.status === 'cancelled')) {
+        assert.equal(cur.status, 'completed', cur.error || 'FFmpeg job failed');
+        assert.ok(fs.existsSync(cur.output_path));
+        assert.ok(cur.output_path !== srcVideo);
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.deepEqual(fs.readFileSync(srcVideo), origBytes, 'Original video must never be modified');
+  }));
+

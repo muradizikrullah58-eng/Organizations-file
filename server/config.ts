@@ -29,16 +29,29 @@ export const MEDIA_TYPES: Array<[string, string]> = [
   ['other', 'سایر'],
 ];
 
+export const DEFAULT_SOURCE_PRIORITY = ['telegram', 'valamoviez.org', 'mymoviz.co', 'link_webs'];
+
 export const DEFAULT_SETTINGS: Record<string, string> = {
   read_only_mode: 'true',
   default_drive: '',
   incoming_folder: '',
-  folder_template: '{english_title} - {persian_title} ({year})',
-  folder_template_no_fa: '{english_title} ({year})',
-  folder_template_no_year: '{english_title} - {persian_title}',
+  airing_anime_folder: '',
+  airing_manhwa_folder: '',
+  folder_template: '{english_title}&{persian_title} [{year}]',
+  folder_template_no_fa: '{english_title} [{year}]',
+  folder_template_no_year: '{english_title}&{persian_title}',
+  source_priority: DEFAULT_SOURCE_PRIORITY.join(','),
+  link_webs_text: [
+    '# منابع دلخواه جست‌وجوی نام و پوستر (هر خط یک آدرس سایت)',
+    'https://valamoviez.org',
+    'https://mymoviz.co',
+    'https://kingofshojo.com',
+    'https://www.webtoons.com',
+  ].join('\n'),
   poster_filename: 'poster.jpg',
-  secondary_poster_filename: 'folder.jpg',
+  secondary_poster_filename: 'cover.jpg',
   save_secondary_poster: 'false',
+  poster_prefer_local: 'true',
   scan_all_extensions: 'true',
   fuzzy_threshold: '62',
   preferred_quality: '1080p',

@@ -78,6 +78,41 @@ foreach ($doc in @("LICENSE", "README.md", "GUIDE_FA.md", "CHANGELOG.md")) {
   if (Test-Path $docPath) { Copy-Item $docPath (Join-Path $PortableDir $doc) }
 }
 
+# Copy Python Telethon helper (telegram_service.py, requirements.txt, install_helper.bat)
+$PyHelperSrc = Join-Path $Root "python_helper"
+if (Test-Path $PyHelperSrc) {
+  Copy-Item -Recurse $PyHelperSrc (Join-Path $PortableDir "python_helper")
+}
+
+# Bundle FFmpeg binaries into tools\ffmpeg\ (reuse local tools\ffmpeg if present, otherwise download static release)
+$FfmpegOutDir = Join-Path $PortableDir "tools\ffmpeg"
+New-Item -ItemType Directory -Force -Path $FfmpegOutDir | Out-Null
+$LocalFfmpegDir = Join-Path $Root "tools\ffmpeg"
+if ((Test-Path (Join-Path $LocalFfmpegDir "ffmpeg.exe")) -and (Test-Path (Join-Path $LocalFfmpegDir "ffprobe.exe"))) {
+  Copy-Item (Join-Path $LocalFfmpegDir "ffmpeg.exe") $FfmpegOutDir
+  Copy-Item (Join-Path $LocalFfmpegDir "ffprobe.exe") $FfmpegOutDir
+  Write-Host "    Bundled local FFmpeg binaries from tools\ffmpeg" -ForegroundColor DarkGray
+} elseif (-not $env:SMAM_SKIP_FFMPEG_DOWNLOAD) {
+  $FfZip = Join-Path $StandaloneDir "ffmpeg-release-essentials.zip"
+  $FfExtract = Join-Path $StandaloneDir "ffmpeg-extract"
+  try {
+    Write-Host "    Downloading static FFmpeg essentials for Windows..." -ForegroundColor DarkGray
+    Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $FfZip -UseBasicParsing -TimeoutSec 180
+    Expand-Archive -Path $FfZip -DestinationPath $FfExtract -Force
+    $FoundFf = Get-ChildItem -Path $FfExtract -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+    $FoundFp = Get-ChildItem -Path $FfExtract -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+    if ($FoundFf) { Copy-Item $FoundFf.FullName (Join-Path $FfmpegOutDir "ffmpeg.exe") }
+    if ($FoundFp) { Copy-Item $FoundFp.FullName (Join-Path $FfmpegOutDir "ffprobe.exe") }
+    if ($FoundFf -and $FoundFp) {
+      Write-Host "    Bundled FFmpeg & FFprobe into tools\ffmpeg" -ForegroundColor Green
+    } else {
+      Write-Warning "FFmpeg archive extracted without ffmpeg.exe/ffprobe.exe."
+    }
+  } catch {
+    Write-Warning "Could not download FFmpeg automatically ($_). Users can place ffmpeg.exe and ffprobe.exe into tools\ffmpeg or install FFmpeg on PATH."
+  }
+}
+
 @"
 @echo off
 title Smart Media Archive Manager (Portable)

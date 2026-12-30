@@ -21,7 +21,15 @@ import {
   openNativeThisPcDialog,
 } from './server/picker.ts';
 import { appendAppLog, redactSecrets } from './server/persistence.ts';
-import { searchPosterCandidates } from './server/posters.ts';
+import {
+  VideoJobManager,
+  checkFfmpegStatus,
+  renderPreviewFrame,
+  type VideoJobOptions,
+} from './server/ffmpeg.ts';
+import { downloadAndCachePoster, searchPosterCandidates } from './server/posters.ts';
+import { lookupTitleAcrossSources } from './server/sources.ts';
+import { TelegramBridge } from './server/telegram_bridge.ts';
 import {
   GITHUB_ACTIONS_URL,
   GITHUB_RELEASES_URL,
@@ -49,6 +57,10 @@ const PUBLIC_ASSETS_DIR = path.resolve(APP_ROOT, 'public', 'assets');
 
 const app = express();
 const store = new ArchiveStore();
+const videoJobs = new VideoJobManager();
+const telegramBridge = new TelegramBridge(store.dataDir);
+process.on('SIGTERM', () => telegramBridge.stop());
+process.on('SIGINT', () => telegramBridge.stop());
 
 process.on('uncaughtException', (err) => {
   appendAppLog(store.dataDir, 'ERROR', 'uncaughtException', err.stack || err.message);
@@ -161,6 +173,10 @@ app.post('/api/drives/select-all', (req: Request, res: Response) => {
   res.json({ drives: store.drives });
 });
 
+app.get('/api/drives/cards', (_req: Request, res: Response) => {
+  res.json(store.getIndependentDriveCards());
+});
+
 app.patch('/api/drives/:driveId', (req: Request, res: Response) => {
   const drive = store.drives.find((d) => d.id === Number(req.params.driveId));
   if (!drive) {
@@ -170,6 +186,7 @@ app.patch('/api/drives/:driveId', (req: Request, res: Response) => {
   if (req.body?.display_name != null) drive.display_name = String(req.body.display_name);
   if (req.body?.media_hint != null) drive.media_hint = String(req.body.media_hint);
   if (req.body?.notes != null) drive.notes = String(req.body.notes);
+  if (typeof req.body?.is_airing === 'boolean') drive.is_airing = req.body.is_airing;
   store.save();
   res.json({ drive });
 });
@@ -890,13 +907,275 @@ app.get('/api/releases/download/:filename', (req: Request, res: Response) => {
   res.download(safePath, path.basename(safePath));
 });
 
+// --- Source Priority Chain (Telegram -> valamoviez.org -> mymoviz.co -> link_webs.txt -> AniList/TMDB) ---
+app.get('/api/sources/lookup', async (req: Request, res: Response) => {
+  const q = String(req.query.q || '').trim();
+  if (!q) {
+    res.status(400).json({ detail: 'نام اثر برای جست‌وجو وارد نشده است.' });
+    return;
+  }
+  try {
+    const out = await lookupTitleAcrossSources({
+      query: q,
+      linkWebsText: store.settings.link_webs_text || '',
+      tmdbApiKey: store.settings.tmdb_api_key || '',
+    });
+    res.json(out);
+  } catch (err) {
+    res.status(500).json({ detail: (err as Error).message });
+  }
+});
+
+// --- Offline Poster Caching & Dashboard Recent Grid ---
+app.get('/api/posters/recent', (req: Request, res: Response) => {
+  const driveId = req.query.drive_id ? Number(req.query.drive_id) : 0;
+  const limit = Math.min(60, Math.max(6, Number(req.query.limit || 24)));
+  const driveMediaIds = driveId > 0
+    ? new Set(store.files.filter((f) => f.drive_id === driveId).map((f) => f.media_item_id))
+    : null;
+  const items = [...store.mediaItems]
+    .filter((m) => !driveMediaIds || driveMediaIds.has(m.id))
+    .sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''))
+    .slice(0, limit)
+    .map((m) => {
+      const relevantFiles = driveId > 0
+        ? store.files.filter((f) => f.media_item_id === m.id && f.drive_id === driveId)
+        : store.files.filter((f) => f.media_item_id === m.id);
+      const hasPoster = Boolean(store.getPosterBlob(m.id) || store.posterUrls.get(m.id));
+      return {
+        id: m.id,
+        title_en: m.title_en,
+        title_fa: m.title_fa,
+        year: m.year,
+        media_type: m.media_type,
+        file_count: relevantFiles.length,
+        completeness_status: m.completeness_status,
+        has_duplicates: m.has_duplicates,
+        primary_folder_path: m.primary_folder_path,
+        poster_api_url: hasPoster ? `/api/media/${m.id}/poster-image` : null,
+      };
+    });
+  res.json({ items, total: items.length });
+});
+
+app.post('/api/posters/cache/:mediaId', async (req: Request, res: Response) => {
+  const id = Number(req.params.mediaId);
+  const item = store.mediaItems.find((m) => m.id === id);
+  if (!item) {
+    res.status(404).json({ detail: 'اثر یافت نشد.' });
+    return;
+  }
+  const posterUrl = String(req.body?.poster_url || '').trim();
+  if (!posterUrl) {
+    res.status(400).json({ detail: 'آدرس تصویر الزامی است.' });
+    return;
+  }
+  try {
+    const saved = await downloadAndCachePoster(posterUrl, id, store.dataDir);
+    item.poster_path = `uploaded:${saved.fileName}`;
+    store.posterUrls.set(id, posterUrl);
+    store.logActivity(`پوستر «${item.title_en || item.title_fa}» به‌صورت آفلاین ذخیره شد.`, 'action', 'posters');
+    store.save();
+    res.json({ ok: true, poster_url: `/api/media/${id}/poster-image`, size_bytes: saved.sizeBytes });
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+// --- FFmpeg Video Tools (Persian RTL Subtitle Burn-in & Logo Overlay) ---
+app.get('/api/ffmpeg/status', async (_req: Request, res: Response) => {
+  res.json(await checkFfmpegStatus());
+});
+
+app.post('/api/video/preview', async (req: Request, res: Response) => {
+  try {
+    const opts = (req.body || {}) as VideoJobOptions;
+    const png = await renderPreviewFrame(opts);
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(png);
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.post('/api/video/enqueue', (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const list: VideoJobOptions[] = Array.isArray(body.jobs) ? body.jobs : [body];
+    const created = list.map((opts) => videoJobs.enqueue(opts));
+    store.logActivity(`${created.length} کار ویدیو به صف FFmpeg اضافه شد.`, 'action', 'video');
+    res.json({ ok: true, created, summary: videoJobs.getActiveSummary() });
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.get('/api/video/jobs', (_req: Request, res: Response) => {
+  res.json(videoJobs.getActiveSummary());
+});
+
+app.post('/api/video/pause', (_req: Request, res: Response) => {
+  videoJobs.pause();
+  res.json({ ok: true, summary: videoJobs.getActiveSummary() });
+});
+
+app.post('/api/video/resume', (_req: Request, res: Response) => {
+  videoJobs.resume();
+  res.json({ ok: true, summary: videoJobs.getActiveSummary() });
+});
+
+app.post('/api/video/cancel', (req: Request, res: Response) => {
+  videoJobs.cancel(typeof req.body?.job_id === 'string' ? req.body.job_id : undefined);
+  res.json({ ok: true, summary: videoJobs.getActiveSummary() });
+});
+
+// --- Python Telethon Helper Bridge (Real Login, Search, Airing Compare, Resumable Downloads) ---
+app.get('/api/telegram/bridge/status', async (_req: Request, res: Response) => {
+  res.json(await telegramBridge.getStatus());
+});
+
+app.post('/api/telegram/auth/send-code', async (req: Request, res: Response) => {
+  try {
+    const phone = String(req.body?.phone || '').trim();
+    if (!phone) {
+      res.status(400).json({ detail: 'شماره تلفن الزامی است.' });
+      return;
+    }
+    res.json(await telegramBridge.sendCode(phone));
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.post('/api/telegram/auth/sign-in', async (req: Request, res: Response) => {
+  try {
+    const code = String(req.body?.code || '').trim();
+    const password = String(req.body?.password || '').trim();
+    res.json(await telegramBridge.signIn(code, password));
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.post('/api/telegram/search', async (req: Request, res: Response) => {
+  try {
+    const query = String(req.body?.query || '').trim();
+    const channels = Array.isArray(req.body?.channels) && req.body.channels.length
+      ? req.body.channels.map(String)
+      : store.telegramConfig.channels;
+    const limit = Math.min(40, Math.max(5, Number(req.body?.limit || 20)));
+    res.json(await telegramBridge.searchChannels(query, channels, limit));
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.post('/api/telegram/compare-airing', async (req: Request, res: Response) => {
+  try {
+    const forward = Boolean(req.body?.forward_to_saved);
+    const channels = Array.isArray(req.body?.channels) && req.body.channels.length
+      ? req.body.channels.map(String)
+      : store.telegramConfig.channels;
+    const airingDriveIds = new Set(store.drives.filter((d) => d.is_airing).map((d) => d.id));
+    const shows = store.mediaItems
+      .filter((m) => airingDriveIds.size === 0 || store.files.some((f) => f.media_item_id === m.id && airingDriveIds.has(f.drive_id)))
+      .slice(0, 30)
+      .map((m) => {
+        const eps = store.files
+          .filter((f) => f.media_item_id === m.id && f.parsed_episode !== null)
+          .map((f) => f.parsed_episode as number);
+        return { title: m.title_en || m.title_fa, have_episodes: Array.from(new Set(eps)) };
+      });
+    res.json(await telegramBridge.compareAiring(shows, channels, forward));
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.get('/api/telegram/downloads', async (_req: Request, res: Response) => {
+  res.json({ downloads: await telegramBridge.syncDownloads() });
+});
+
+app.post('/api/telegram/downloads/start', async (req: Request, res: Response) => {
+  try {
+    const destDir = String(req.body?.dest_dir || store.settings.incoming_folder || '').trim();
+    if (!destDir) {
+      res.status(400).json({ detail: 'ابتدا مسیر پوشهٔ دانلودها (فایل‌های جدید) را در تنظیمات مشخص کنید.' });
+      return;
+    }
+    const item = await telegramBridge.startDownload({
+      channel: String(req.body?.channel || ''),
+      message_id: Number(req.body?.message_id || 0),
+      filename: String(req.body?.filename || ''),
+      dest_dir: destDir,
+      quality: String(req.body?.quality || ''),
+      total_bytes: Number(req.body?.total_bytes || 0),
+    });
+    res.json({ ok: true, item });
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.post('/api/telegram/downloads/control', async (req: Request, res: Response) => {
+  try {
+    const taskId = String(req.body?.task_id || '');
+    const action = req.body?.action as 'pause' | 'resume' | 'cancel';
+    if (!['pause', 'resume', 'cancel'].includes(action)) {
+      res.status(400).json({ detail: 'عملیات نامعتبر است.' });
+      return;
+    }
+    await telegramBridge.controlDownload(taskId, action);
+    res.json({ ok: true, downloads: await telegramBridge.syncDownloads() });
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+// --- Full Safe Backup Restore ---
+app.post('/api/backup/restore', (req: Request, res: Response) => {
+  try {
+    res.json(store.restoreArchiveBackup(req.body || {}));
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+// --- Unified Active Task Progress Bar (Scan + FFmpeg + Telegram) ---
+app.get('/api/tasks/active', async (_req: Request, res: Response) => {
+  const vSum = videoJobs.getActiveSummary();
+  const dlList = telegramBridge.downloads;
+  const activeDl = dlList.find((d) => d.status === 'downloading' || d.status === 'paused' || d.status === 'queued') || null;
+  res.json({
+    scan: store.activeScan,
+    video: vSum.active_job
+      ? {
+          id: vSum.active_job.id,
+          status: vSum.active_job.status,
+          progress_pct: vSum.active_job.progress_pct,
+          label: path.basename(vSum.active_job.video_path),
+          queued_count: vSum.queued_count,
+        }
+      : null,
+    download: activeDl
+      ? {
+          id: activeDl.task_id,
+          status: activeDl.status,
+          progress_pct: activeDl.progress_pct,
+          label: activeDl.filename,
+        }
+      : null,
+  });
+});
+
 // SPA fallback
 app.get('*', (_req: Request, res: Response) => {
   res.sendFile(path.join(BROWSER_UI_DIR, 'index.html'));
 });
 
 const PORT = Number(process.env.PORT || 3000);
-const HOST = process.env.HOST || '127.0.0.1';
+const HOST = process.env.HOST || (process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1');
 app.listen(PORT, HOST, () => {
   appendAppLog(store.dataDir, 'INFO', 'server', `Started ${APP_NAME} v${APP_VERSION} on http://${HOST}:${PORT} (${compactKey(APP_NAME)})`);
   console.log(`[${APP_NAME}] running on http://${HOST}:${PORT}`);

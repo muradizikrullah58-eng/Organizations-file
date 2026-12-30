@@ -15,10 +15,18 @@ import { analyzeEpisodesForItem, compressRanges, type EpisodeFileRow, type Media
 import {
   compactKey,
   detectLanguage,
+  formatStandardFolderName,
   normalizeForSearch,
   parseMediaName,
   scoreCandidate,
 } from './metadata.ts';
+import { findLocalPosterInFolder } from './posters.ts';
+import {
+  clearTelegramVault,
+  getVaultEncryptionMode,
+  loadTelegramVault,
+  saveTelegramVault,
+} from './vault.ts';
 import {
   appendAppLog,
   atomicWriteJson,
@@ -64,6 +72,7 @@ export interface DriveRecord {
   notes: string;
   is_custom: boolean;
   is_selected: boolean;
+  is_airing?: boolean;
   total_bytes: number;
   free_bytes: number;
   scan_status: 'never_scanned' | 'scanning' | 'paused' | 'completed' | 'failed';
@@ -455,12 +464,13 @@ export class ArchiveStore {
     this.errors = Array.isArray(saved.errors) ? saved.errors : [];
     this.settings = { ...DEFAULT_SETTINGS, ...(saved.settings || {}) };
     this.telegramSources = Array.isArray(saved.telegramSources) ? saved.telegramSources : [];
+    const vault = loadTelegramVault(this.dataDir);
     this.telegramConfig = {
-      api_id: saved.telegramConfig?.api_id || '',
-      api_hash: '', // Never persisted to disk
-      proxy: saved.telegramConfig?.proxy || '',
+      api_id: vault?.api_id || saved.telegramConfig?.api_id || '',
+      api_hash: vault?.api_hash || '', // Loaded only from AES-256-GCM vault.enc, never archive-state.json
+      proxy: vault?.proxy || saved.telegramConfig?.proxy || '',
       channels: Array.isArray(saved.telegramConfig?.channels) ? saved.telegramConfig.channels : [...DEFAULT_TELEGRAM_CHANNELS],
-      updated_at: saved.telegramConfig?.updated_at || null,
+      updated_at: vault?.updated_at || saved.telegramConfig?.updated_at || null,
     };
     this.autopilotConfig = {
       new_in: saved.autopilotConfig?.new_in || 'در حال پخش',
@@ -582,6 +592,17 @@ export class ArchiveStore {
   getPosterBlob(mediaId: number): PosterBlob | null {
     const mem = this.posterBlobs.get(mediaId);
     if (mem) return mem;
+    // Priority 1: Check local poster.jpg / cover.jpg inside the series folder first!
+    const item = this.mediaItems.find((m) => m.id === mediaId);
+    if (item && this.settings.poster_prefer_local !== 'false' && item.primary_folder_path) {
+      const localFolderPoster = findLocalPosterInFolder(item.primary_folder_path);
+      if (localFolderPoster) {
+        const blob = { data: localFolderPoster.data, mime: localFolderPoster.mimeType };
+        this.posterBlobs.set(mediaId, blob);
+        return blob;
+      }
+    }
+    // Priority 2: Cached online/uploaded poster in <dataDir>/posters/
     const fromDisk = readPosterFromDisk(this.dataDir, mediaId);
     if (fromDisk) {
       const blob = { data: fromDisk.data, mime: fromDisk.mimeType };
@@ -589,6 +610,84 @@ export class ArchiveStore {
       return blob;
     }
     return null;
+  }
+
+  getIndependentDriveCards() {
+    const cards = this.drives.map((d) => {
+      const driveFiles = this.files.filter((f) => f.drive_id === d.id);
+      const mediaIds = new Set(driveFiles.map((f) => f.media_item_id));
+      const folderSet = new Set(driveFiles.map((f) => f.folder_path));
+      const indexedBytes = driveFiles.reduce((acc, f) => acc + f.size_bytes, 0);
+      const duplicateFiles = driveFiles.filter((f) => f.is_duplicate).length;
+      const errorCount = this.errors.filter((e) => e.drive_id === d.id).length;
+
+      let missingEpisodes = 0;
+      for (const mid of mediaIds) {
+        const item = this.mediaItems.find((m) => m.id === mid);
+        if (!item) continue;
+        const itemDriveFiles = driveFiles.filter((f) => f.media_item_id === mid);
+        const analysis = analyzeEpisodesForItem(item, itemDriveFiles);
+        missingEpisodes += analysis.total_missing_episodes + (analysis.chapters?.missing_chapters.length || 0);
+      }
+
+      const usedBytes = d.total_bytes > 0 ? Math.max(0, d.total_bytes - d.free_bytes) : indexedBytes;
+      const totalBytes = d.total_bytes > 0 ? d.total_bytes : indexedBytes;
+      const usedPct = totalBytes > 0 ? Math.min(100, Math.round((usedBytes / totalBytes) * 100)) : 0;
+      const activeSess = this.sessions.find((s) => s.drive_id === d.id && (s.status === 'running' || s.status === 'paused'));
+
+      return {
+        id: d.id,
+        label: d.label,
+        path: d.path,
+        display_name: d.display_name,
+        media_hint: d.media_hint,
+        is_airing: Boolean(d.is_airing),
+        is_selected: d.is_selected,
+        scan_status: d.scan_status,
+        last_scan_at: d.last_scan_at,
+        shows_count: mediaIds.size,
+        files_count: driveFiles.length,
+        folders_count: folderSet.size,
+        total_bytes: totalBytes,
+        used_bytes: usedBytes,
+        free_bytes: d.free_bytes,
+        indexed_bytes: indexedBytes,
+        used_pct: usedPct,
+        duplicate_count: duplicateFiles,
+        missing_count: missingEpisodes,
+        error_count: errorCount,
+        paused_session_id: activeSess?.status === 'paused' ? activeSess.id : null,
+      };
+    });
+
+    const totalBytesAll = cards.reduce((a, c) => a + c.total_bytes, 0);
+    const usedBytesAll = cards.reduce((a, c) => a + c.used_bytes, 0);
+    const freeBytesAll = cards.reduce((a, c) => a + c.free_bytes, 0);
+    const allCard = {
+      id: 0,
+      label: 'همه',
+      path: '',
+      display_name: 'جمع کل آرشیو',
+      media_hint: 'all',
+      is_airing: false,
+      is_selected: true,
+      scan_status: this.activeScan.is_running ? 'scanning' : 'idle',
+      last_scan_at: cards.map((c) => c.last_scan_at).filter(Boolean).sort().reverse()[0] || null,
+      shows_count: this.mediaItems.length,
+      files_count: this.files.length,
+      folders_count: new Set(this.files.map((f) => f.folder_path)).size,
+      total_bytes: totalBytesAll,
+      used_bytes: usedBytesAll,
+      free_bytes: freeBytesAll,
+      indexed_bytes: cards.reduce((a, c) => a + c.indexed_bytes, 0),
+      used_pct: totalBytesAll > 0 ? Math.min(100, Math.round((usedBytesAll / totalBytesAll) * 100)) : 0,
+      duplicate_count: cards.reduce((a, c) => a + c.duplicate_count, 0),
+      missing_count: cards.reduce((a, c) => a + c.missing_count, 0),
+      error_count: this.errors.length,
+      paused_session_id: null,
+    };
+
+    return { all_card: allCard, drives: cards };
   }
 
   recomputeMediaSummary(mediaId: number): void {
@@ -1800,10 +1899,7 @@ export class ArchiveStore {
         };
       }
 
-      const folderName = (parsed.year ? `${parsed.title_en} (${parsed.year})` : parsed.title_en)
-        .replace(/[<>:"/\\|?*]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
+      const folderName = formatStandardFolderName(parsed.title_en, parsed.title_fa, parsed.year);
       const bucket = parsed.media_type_hint || 'Anime';
       const proposedDest = path.join(targetRoot, bucket, folderName, filename);
 
@@ -2120,8 +2216,10 @@ export class ArchiveStore {
   getTelegramStatus() {
     const hash = this.telegramConfig.api_hash;
     const maskedHash = hash ? `••••••${hash.slice(-4)}` : '';
+    const encMode = getVaultEncryptionMode(this.dataDir);
     return {
-      phase: 'config_only_no_mtproto',
+      phase: 'telethon_bridge',
+      encryption_mode: encMode,
       telethon_installed: false,
       live_search_available: false,
       saved_messages_mode: 'read_only',
@@ -2134,11 +2232,11 @@ export class ArchiveStore {
       updated_at: this.telegramConfig.updated_at,
       sources: this.telegramSources,
       message:
-        'جست‌وجو و دانلود زنده تلگرام (MTProto/Telethon) در این نسخه Node.js فعال نیست. مقادیر api_hash فقط در حافظه نشست جاری نگهداری می‌شوند و هرگز روی دیسک، لاگ یا فایل backup ذخیره نمی‌شوند.',
+        'اطلاعات حساب تلگرام در خزانهٔ محلی رمزگذاری‌شده (AES-256-GCM / DPAPI) نگهداری می‌شود و هرگز در لاگ، GitHub یا فایل backup قرار نمی‌گیرد.',
     };
   }
 
-  saveTelegramConfig(opts: { api_id?: string; api_hash?: string; proxy?: string }) {
+  saveTelegramConfig(opts: { api_id?: string; api_hash?: string; proxy?: string; phone?: string }) {
     const apiId = String(opts.api_id ?? '').trim();
     const apiHash = String(opts.api_hash ?? '').trim();
     const proxy = String(opts.proxy ?? '').trim();
@@ -2149,15 +2247,21 @@ export class ArchiveStore {
     if (apiHash && !/^[a-fA-F0-9]{16,64}$/.test(apiHash)) {
       throw new Error('فرمت api_hash معتبر نیست (باید رشته هگز ۱۶ تا ۶۴ کاراکتری باشد).');
     }
-    if (proxy && !/^[A-Za-z0-9._-]+:\d{2,5}$/.test(proxy)) {
-      throw new Error('فرمت پراکسی باید مانند 127.0.0.1:1080 باشد.');
+    if (proxy && !/^(?:socks5:\/\/|socks4:\/\/|https?:\/\/)?[A-Za-z0-9._-]+:\d{2,5}$/i.test(proxy)) {
+      throw new Error('فرمت پراکسی باید مانند 127.0.0.1:1080 یا socks5://127.0.0.1:1080 باشد.');
     }
 
     if (apiId) this.telegramConfig.api_id = apiId;
-    if (apiHash) this.telegramConfig.api_hash = apiHash; // Memory only
+    if (apiHash) this.telegramConfig.api_hash = apiHash;
     this.telegramConfig.proxy = proxy;
-    this.telegramConfig.updated_at = nowIso();
-    this.logActivity('تنظیمات اتصال تلگرام به‌روزرسانی شد (api_hash فقط در حافظه نشست است).', 'action', 'telegram');
+    const savedVault = saveTelegramVault(this.dataDir, {
+      api_id: this.telegramConfig.api_id,
+      api_hash: this.telegramConfig.api_hash,
+      proxy: this.telegramConfig.proxy,
+      phone: String(opts.phone || ''),
+    });
+    this.telegramConfig.updated_at = savedVault.updated_at;
+    this.logActivity(`اطلاعات تلگرام با رمزگذاری (${savedVault.encryption_mode}) ذخیره شد.`, 'action', 'telegram');
     this.save();
     return this.getTelegramStatus();
   }
@@ -2167,7 +2271,8 @@ export class ArchiveStore {
     this.telegramConfig.api_hash = '';
     this.telegramConfig.proxy = '';
     this.telegramConfig.updated_at = nowIso();
-    this.logActivity('اطلاعات اتصال تلگرام پاک شد.', 'info', 'telegram');
+    clearTelegramVault(this.dataDir);
+    this.logActivity('خزانهٔ رمزگذاری‌شده و اطلاعات اتصال تلگرام پاک شد.', 'info', 'telegram');
     this.save();
     return this.getTelegramStatus();
   }
@@ -2400,12 +2505,70 @@ export class ArchiveStore {
       version: '1.1.0',
       drives: this.drives,
       media_items: this.mediaItems,
+      files: this.files,
       files_count: this.files.length,
       aliases: this.aliases,
       telegram_channels: this.telegramConfig.channels,
       missing_episodes,
       organizer_history: this.organizerHistory,
+      custom_folders: this.customFolders,
       settings: safeSettings,
+    };
+  }
+
+  /** Safe full restore from backup JSON (never overwrites Telegram secrets or redacted keys). */
+  restoreArchiveBackup(payload: Record<string, unknown>) {
+    if (!payload || typeof payload !== 'object') {
+      throw new Error('فایل پشتیبان نامعتبر است.');
+    }
+    if (Array.isArray(payload.drives)) {
+      this.drives = payload.drives as DriveRecord[];
+    }
+    if (Array.isArray(payload.media_items)) {
+      this.mediaItems = payload.media_items as MediaItemSummary[];
+    }
+    if (Array.isArray(payload.files)) {
+      this.files = payload.files as EpisodeFileRow[];
+    }
+    if (Array.isArray(payload.aliases)) {
+      this.aliases = payload.aliases as AliasRecord[];
+    }
+    if (Array.isArray(payload.telegram_channels)) {
+      this.telegramConfig.channels = payload.telegram_channels.filter((x): x is string => typeof x === 'string');
+    }
+    if (Array.isArray(payload.organizer_history)) {
+      this.organizerHistory = payload.organizer_history as OrganizerBatch[];
+    }
+    if (Array.isArray(payload.custom_folders)) {
+      this.customFolders = payload.custom_folders as CustomFolderRecord[];
+    }
+    if (payload.settings && typeof payload.settings === 'object') {
+      const incoming = payload.settings as Record<string, string>;
+      for (const [k, v] of Object.entries(incoming)) {
+        if (k === 'tmdb_api_key' && (v === '[REDACTED]' || v === '***')) continue;
+        if (typeof v === 'string') this.settings[k] = v;
+      }
+    }
+    const maxId = (arr: Array<{ id?: number }>) => arr.reduce((m, x) => Math.max(m, Number(x.id) || 0), 0);
+    this.nextId = {
+      drive: Math.max(this.nextId.drive, maxId(this.drives) + 1),
+      media: Math.max(this.nextId.media, maxId(this.mediaItems) + 1),
+      file: Math.max(this.nextId.file, maxId(this.files) + 1),
+      alias: Math.max(this.nextId.alias, maxId(this.aliases) + 1),
+      session: this.nextId.session,
+      log: this.nextId.log,
+      error: this.nextId.error,
+      telegram: this.nextId.telegram,
+    };
+    this.ensureBuiltinAliasesPresent();
+    this.logActivity('پشتیبان آرشیو با موفقیت بازیابی شد (کلیدهای تلگرام دست‌نخورده ماندند).', 'action', 'backup');
+    this.save();
+    return {
+      ok: true,
+      drives: this.drives.length,
+      media_items: this.mediaItems.length,
+      files: this.files.length,
+      aliases: this.aliases.length,
     };
   }
 

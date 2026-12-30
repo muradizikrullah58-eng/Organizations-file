@@ -50,6 +50,11 @@ const NOISE_WORD_RE = /\b(?:farsi|persian|sub|dub|end|complete|final|uncensored|
 const RELEASE_GROUP_RE = /^\s*\[[^\]]{1,25}\]\s*(?=[A-Za-z\u0600-\u06FF])/;
 const SPACE_RE = /\s+/g;
 
+const DOUBLE_EPISODE_RE = /(?<![A-Za-z0-9])(?:S(\d{1,2})\s*[.\-_ ]?\s*)?E(?:P)?(\d{1,4})\s*(?:[-–—~]|E)\s*(?:E(?:P)?)?(\d{1,4})(?!\d)/i;
+const VERSION_TAG_RE = /(?<![A-Za-z])v([2-9])(?![A-Za-z0-9])/i;
+const SPECIAL_TYPE_RE = /(?<![A-Za-z0-9])(ova|ona|oad|special|sp|nced|ncop)(?![A-Za-z0-9])/i;
+const SUB_EXTS = new Set(['.srt', '.ass', '.ssa', '.vtt', '.sub', '.idx']);
+
 export interface ParsedMedia {
   raw_name: string;
   title_en: string;
@@ -58,12 +63,40 @@ export interface ParsedMedia {
   year: number | null;
   season: number | null;
   episode: number | null;
+  episode_end: number | null;
   abs_episode: number | null;
   part: number | null;
   chapter: number | null;
+  version: number | null;
+  special_type: 'ova' | 'ona' | 'special' | 'movie' | null;
+  is_subtitle: boolean;
+  is_archive_bundle: boolean;
   quality: string;
   extension: string;
   media_type_hint: string;
+}
+
+export function sanitizeWindowsName(name: string): string {
+  return String(name || '')
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/[. ]+$/g, '')
+    .trim();
+}
+
+export function formatStandardFolderName(
+  titleEn: string,
+  titleFa: string,
+  year: number | null,
+): string {
+  const en = sanitizeWindowsName(titleEn);
+  const fa = sanitizeWindowsName(titleFa);
+  const yr = year && year >= 1900 && year <= 2039 ? `[${year}]` : '';
+  if (en && fa && yr) return `${en}&${fa} ${yr}`;
+  if (en && fa) return `${en}&${fa}`;
+  if (en && yr) return `${en} ${yr}`;
+  if (fa && yr) return `${fa} ${yr}`;
+  return en || fa || 'Untitled';
 }
 
 export function normalizePersian(text: string): string {
@@ -229,9 +262,14 @@ export function parseMediaName(
     year: null,
     season: null,
     episode: null,
+    episode_end: null,
     abs_episode: null,
     part: null,
     chapter: null,
+    version: null,
+    special_type: null,
+    is_subtitle: SUB_EXTS.has(ext),
+    is_archive_bundle: ARCHIVE_EXTENSIONS.has(ext),
     quality: '',
     extension: ext,
     media_type_hint: 'other',
@@ -251,6 +289,22 @@ export function parseMediaName(
     working = working.replace(YEAR_RE, ' ');
   }
 
+  // Revision version tag (e.g. E04v2)
+  const vm = working.match(VERSION_TAG_RE);
+  if (vm) {
+    result.version = Number(vm[1]);
+    working = working.replace(VERSION_TAG_RE, ' ');
+  }
+
+  // Special / OVA / ONA
+  const spm = working.match(SPECIAL_TYPE_RE);
+  if (spm) {
+    const k = spm[1].toLowerCase();
+    if (k === 'ova' || k === 'oad') result.special_type = 'ova';
+    else if (k === 'ona') result.special_type = 'ona';
+    else result.special_type = 'special';
+  }
+
   // Absolute episode hint (e.g. "abs 120" or "#120")
   const absm = working.match(ABS_EPISODE_RE);
   if (absm) {
@@ -258,12 +312,28 @@ export function parseMediaName(
     working = working.replace(ABS_EPISODE_RE, ' ');
   }
 
+  // Double episode (e.g. S01E01-E02, E03-04, S01E03E04)
+  const dbl = working.match(DOUBLE_EPISODE_RE);
+  if (dbl) {
+    const sNum = dbl[1] ? Number(dbl[1]) : null;
+    const ep1 = Number(dbl[2]);
+    const ep2 = Number(dbl[3]);
+    if (ep2 > ep1 && ep2 - ep1 <= 5) {
+      if (sNum !== null) result.season = sNum;
+      result.episode = ep1;
+      result.episode_end = ep2;
+      working = working.replace(DOUBLE_EPISODE_RE, ' ');
+    }
+  }
+
   // SxxEyy
-  const se = working.match(SXXEYY_RE);
-  if (se) {
-    result.season = Number(se[1]);
-    result.episode = Number(se[2]);
-    working = working.replace(SXXEYY_RE, ' ');
+  if (result.episode === null) {
+    const se = working.match(SXXEYY_RE);
+    if (se) {
+      result.season = Number(se[1]);
+      result.episode = Number(se[2]);
+      working = working.replace(SXXEYY_RE, ' ');
+    }
   }
 
   // Season word / ordinal
@@ -354,11 +424,20 @@ export function parseMediaName(
 
   const [enParts, faParts] = splitBilingualParts(working);
   if (enParts.length > 0) {
-    const primaryEn =
-      result.episode !== null || result.chapter !== null
-        ? enParts[0].replace(/\s+\d{1,3}$/, '').trim()
-        : enParts[0];
-    result.title_en = primaryEn || enParts[0];
+    // Preserve numbers that belong inside titles (e.g. "Mob Psycho 100", "Kaiju No. 8", "Ben 10", "86")
+    const candidateEn = enParts[0];
+    const hasTitleNumMarker = /\b(?:no\.?|num(?:ber)?|vol\.?|part|mob\s+psycho|ben)\s+\d{1,3}$/i.test(candidateEn);
+    const trailingNumMatch = candidateEn.match(/\s+(\d{1,3})$/);
+    const shouldStripTrailing =
+      !hasTitleNumMarker &&
+      trailingNumMatch &&
+      result.episode !== null &&
+      Number(trailingNumMatch[1]) === result.episode &&
+      candidateEn.length > trailingNumMatch[0].length + 2;
+    const primaryEn = shouldStripTrailing
+      ? candidateEn.slice(0, -trailingNumMatch[0].length).trim()
+      : candidateEn;
+    result.title_en = primaryEn || candidateEn;
     result.extra_aliases.push(...enParts.slice(1));
   }
   if (faParts.length > 0) {

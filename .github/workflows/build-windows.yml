@@ -40,6 +40,14 @@ jobs:
           npm test
           npm run lint
 
+      - name: Setup Python & verify Telethon helper syntax
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Check Python helper syntax
+        run: python -m py_compile python_helper/telegram_service.py
+
       - name: Ensure Inno Setup is installed
         shell: pwsh
         run: |

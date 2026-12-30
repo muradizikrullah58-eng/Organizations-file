@@ -91,7 +91,7 @@ export function checkLocalRequestOrigin(input: {
     if (isTrustedHost(originHost)) {
       return { allowed: true };
     }
-    // Behind a TLS-terminating reverse proxy forwarding to local loopback (e.g. Cloud Run preview),
+    // Behind a TLS-terminating reverse proxy forwarding to local loopback,
     // the browser enforces Sec-Fetch-Site: same-origin (cannot be forged by foreign websites).
     if (secFetchSite === 'same-origin' && lowerOrigin.startsWith('https://') && (!hostName || LOOPBACK_HOSTS.has(hostName))) {
       return { allowed: true };
