@@ -19,6 +19,12 @@
     paletteTimer: null,
     archiveLayout: localStorage.getItem('smam_archive_layout') || 'wall',
     prevNums: {},
+    activeDriveSlug: '',
+    driveDetail: null,
+    driveTab: 'works',
+    driveSearchQuery: '',
+    driveSearchItems: null,
+    systemDrivesData: null,
   };
 
   // ===== UTILITIES =====
@@ -158,6 +164,7 @@
       cancelled: tr('لغوشده', 'Cancelled'),
       failed: tr('خطا', 'Error'),
       error: tr('خطا', 'Error'),
+      offline: tr('آفلاین', 'Offline'),
     };
     return map[status] || status || '—';
   }
@@ -187,6 +194,8 @@
 
   const VIEW_TITLES = {
     dashboard: { fa: 'داشبورد', en: 'Dashboard' },
+    'this-pc': { fa: 'این رایانه (This PC)', en: 'This PC' },
+    drive: { fa: 'درایو', en: 'Drive' },
     archive: { fa: 'آرشیو', en: 'Archive' },
     incoming: { fa: 'فایل‌های جدید', en: 'New Files' },
     telegram: { fa: 'تلگرام', en: 'Telegram' },
@@ -195,6 +204,9 @@
   };
 
   function getViewTitle(view) {
+    if (view === 'drive' && STATE.driveDetail?.drive) {
+      return STATE.driveDetail.drive.display_name || STATE.driveDetail.drive.label || tr('درایو', 'Drive');
+    }
     const meta = VIEW_TITLES[view] || VIEW_TITLES.dashboard;
     return tr(meta.fa, meta.en);
   }
@@ -231,11 +243,19 @@
       );
     }
 
-    $('topbarTitle').textContent = getViewTitle(STATE.view);
+    setTopbarTitle(getViewTitle(STATE.view));
     applyTheme(STATE.theme);
     updateDriveContextLabel();
     renderHeroSummary();
     updateTopbarStatus();
+  }
+
+  function setTopbarTitle(text) {
+    const el = $('topbarTitle');
+    if (!el) return;
+    const val = String(text || '');
+    el.textContent = val;
+    el.classList.toggle('ltr-iso', looksLikePathOrDrive(val));
   }
 
   function updateDriveContextLabel() {
@@ -243,10 +263,12 @@
     if (!el) return;
     if (STATE.activeDriveId === 0) {
       el.textContent = tr('همهٔ درایوها', 'All Drives');
+      el.classList.remove('ltr-iso');
     } else {
       const drv = STATE.drives.find((d) => d.id === STATE.activeDriveId);
       const name = drv ? `${drv.display_name || drv.label}` : `#${STATE.activeDriveId}`;
       el.textContent = name;
+      el.classList.toggle('ltr-iso', looksLikePathOrDrive(name));
     }
   }
 
@@ -254,10 +276,80 @@
     document.body.classList.remove('sidebar-open');
   }
 
-  // ===== NAVIGATION =====
-  function switchView(view) {
+  // ===== NAVIGATION & HASH ROUTING (#/this-pc, #/drive/D) =====
+  function parseRouteFromHash() {
+    const raw = String(window.location.hash || '').replace(/^#\/?/, '').trim();
+    if (!raw) return { view: 'dashboard', slug: '' };
+    const parts = raw.split('/').filter(Boolean);
+    if (parts[0] === 'drive' && parts[1]) {
+      return { view: 'drive', slug: decodeURIComponent(parts[1]) };
+    }
+    if (VIEW_TITLES[parts[0]] && parts[0] !== 'drive') {
+      return { view: parts[0], slug: '' };
+    }
+    return { view: 'dashboard', slug: '' };
+  }
+
+  function setRouteHash(view, slug = '') {
+    const target = view === 'drive' && slug
+      ? `#/drive/${encodeURIComponent(slug)}`
+      : `#/${view}`;
+    if (window.location.hash !== target) {
+      window.location.hash = target;
+    }
+  }
+
+  function renderSidebarDrives() {
+    const group = $('sidebarDrivesGroup');
+    const list = $('sidebarDrivesList');
+    if (!group || !list) return;
+    if (!STATE.drives.length) {
+      group.style.display = 'none';
+      list.innerHTML = '';
+      return;
+    }
+    group.style.display = '';
+    list.innerHTML = STATE.drives.map((d) => {
+      const slug = d.slug || String(d.id);
+      const isActive = STATE.view === 'drive' && STATE.activeDriveSlug.toLowerCase() === slug.toLowerCase();
+      const online = d.is_online !== false;
+      const shortLabel = d.label || slug;
+      const titleText = d.display_name && d.display_name !== shortLabel ? d.display_name : d.path || shortLabel;
+      const titleIsPath = looksLikePathOrDrive(titleText);
+      return `
+        <button type="button" class="sidebar-drive-item ${isActive ? 'active' : ''}" data-sidebar-drive-slug="${esc(slug)}" title="${esc(d.path)} (${online ? tr('آنلاین', 'Online') : tr('آفلاین', 'Offline')})">
+          <span class="sidebar-drive-main">
+            <span class="sidebar-drive-label ltr-iso">${esc(shortLabel)}</span>
+            <span class="sidebar-drive-name ${titleIsPath ? 'ltr-iso' : ''}">${esc(titleText)}</span>
+          </span>
+          <span class="sidebar-drive-dot ${online ? 'online' : 'offline'}" aria-label="${online ? tr('آنلاین', 'Online') : tr('آفلاین', 'Offline')}"></span>
+        </button>
+      `;
+    }).join('');
+
+    list.querySelectorAll('[data-sidebar-drive-slug]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const slug = btn.getAttribute('data-sidebar-drive-slug') || '';
+        if (slug) navigateToDrive(slug);
+      });
+    });
+  }
+
+  function navigateToDrive(slug) {
+    STATE.activeDriveSlug = String(slug || '').trim();
+    STATE.driveSearchQuery = '';
+    STATE.driveSearchItems = null;
+    STATE.driveTab = 'works';
+    setRouteHash('drive', STATE.activeDriveSlug);
+    switchView('drive', { skipHash: true, driveSlug: STATE.activeDriveSlug });
+  }
+
+  function switchView(view, opts = {}) {
     if (!VIEW_TITLES[view]) return;
     STATE.view = view;
+    if (!opts.skipHash) {
+      setRouteHash(view, opts.driveSlug || STATE.activeDriveSlug);
+    }
     closeMobileSidebar();
     document.querySelectorAll('#mainNav .nav-item').forEach((btn) => {
       btn.classList.toggle('active', btn.getAttribute('data-view') === view);
@@ -265,9 +357,12 @@
     document.querySelectorAll('.view').forEach((sec) => {
       sec.classList.toggle('active', sec.id === `view-${view}`);
     });
-    $('topbarTitle').textContent = getViewTitle(view);
+    renderSidebarDrives();
+    setTopbarTitle(getViewTitle(view));
 
     if (view === 'dashboard') loadDashboard();
+    else if (view === 'this-pc') loadThisPcView();
+    else if (view === 'drive') loadDrivePage(opts.driveSlug || STATE.activeDriveSlug);
     else if (view === 'archive') loadArchiveView();
     else if (view === 'incoming') loadIncomingView();
     else if (view === 'telegram') loadTelegramView();
@@ -453,6 +548,7 @@
       }
       renderHeroSummary();
       renderDriveCards();
+      renderSidebarDrives();
       updateTopbarStatus();
       populateDriveFilterSelect();
       updateDriveContextLabel();
@@ -469,21 +565,25 @@
 
   function buildDriveCardHtml(card, isAll) {
     const selected = STATE.activeDriveId === card.id;
+    const isOffline = !isAll && card.is_online === false;
     let effectiveStatus = card.scan_status || 'idle';
-    if (isAll && (effectiveStatus === 'idle' || effectiveStatus === 'completed') && Number(card.error_count || 0) > 0) {
+    if (isOffline) {
+      effectiveStatus = 'offline';
+    } else if (isAll && (effectiveStatus === 'idle' || effectiveStatus === 'completed') && Number(card.error_count || 0) > 0) {
       effectiveStatus = 'error';
     }
     const statusText = scanStatusLabel(effectiveStatus);
-    const badgeCls = scanStatusBadgeClass(effectiveStatus);
+    const badgeCls = isOffline ? 'badge-warn' : scanStatusBadgeClass(effectiveStatus);
     const pct = Math.max(0, Math.min(100, Number(card.used_pct || 0)));
     const spaceSummary = card.total_bytes > 0
       ? `${formatBytes(card.used_bytes)} / ${formatBytes(card.total_bytes)}`
       : formatBytes(card.indexed_bytes);
     const rawTitle = isAll ? tr('همهٔ درایوها', 'All Drives') : (card.display_name || card.label || '');
     const titleIsPath = !isAll && looksLikePathOrDrive(rawTitle);
+    const slug = card.slug || String(card.id);
 
     return `
-      <article class="drive-card ${selected ? 'selected' : ''}" data-drive-card="${card.id}" role="button" tabindex="0" aria-pressed="${selected}">
+      <article class="drive-card ${selected ? 'selected' : ''} ${isOffline ? 'is-offline' : ''}" data-drive-card="${card.id}" data-drive-slug="${esc(slug)}" role="button" tabindex="0" aria-pressed="${selected}">
         <div class="drive-card-head">
           <div style="min-width:0;">
             <div class="drive-card-title ${titleIsPath ? 'ltr-iso' : ''}">${esc(rawTitle)}</div>
@@ -521,7 +621,8 @@
           </div>
         ` : `
           <div class="drive-card-actions">
-            <button type="button" class="btn btn-primary btn-sm" data-card-action="scan" data-drive-id="${card.id}">${tr('اسکن', 'Scan')}</button>
+            <button type="button" class="btn btn-primary btn-sm" data-card-action="open-page" data-drive-slug="${esc(slug)}">${tr('باز کردن صفحه', 'Open Page')}</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-card-action="scan" data-drive-id="${card.id}">${tr('اسکن', 'Scan')}</button>
             ${card.paused_session_id
               ? `<button type="button" class="btn btn-secondary btn-sm" data-card-action="resume" data-session-id="${card.paused_session_id}">${tr('ادامه', 'Resume')}</button>`
               : `<button type="button" class="btn btn-secondary btn-sm" data-card-action="pause-scan">${tr('توقف', 'Pause')}</button>`
@@ -570,17 +671,24 @@
       });
     });
 
+    bindDriveCardActions(grid, loadDashboard);
+  }
+
+  function bindDriveCardActions(grid, refreshFn) {
     grid.querySelectorAll('[data-card-action]').forEach((btn) => {
       btn.addEventListener('click', async (e) => {
         e.stopPropagation();
         const act = btn.getAttribute('data-card-action');
         const drvId = Number(btn.getAttribute('data-drive-id') || 0);
         try {
-          if (act === 'scan' && drvId > 0) {
+          if (act === 'open-page') {
+            const slug = btn.getAttribute('data-drive-slug') || '';
+            if (slug) navigateToDrive(slug);
+          } else if (act === 'scan' && drvId > 0) {
             await api('/api/scan/start', { method: 'POST', body: { drive_ids: [drvId], scan_type: 'full' } });
             toast(tr('اسکن واقعی درایو آغاز شد.', 'Drive scan started.'), 'ok');
             pollTasksOnce();
-            setTimeout(loadDashboard, 600);
+            setTimeout(refreshFn, 600);
           } else if (act === 'scan-all') {
             const ids = STATE.drives.map((d) => d.id);
             if (!ids.length) {
@@ -603,7 +711,7 @@
             const currentlyAiring = btn.getAttribute('data-airing') === '1';
             await api(`/api/drives/${drvId}`, { method: 'PATCH', body: { is_airing: !currentlyAiring } });
             toast(tr('وضعیت «درحال پخش» درایو تغییر کرد.', 'Airing flag updated.'), 'ok');
-            loadDashboard();
+            refreshFn();
           } else if (act === 'remove' && drvId > 0) {
             const drv = STATE.drives.find((d) => d.id === drvId);
             openModal(
@@ -623,7 +731,7 @@
                 closeModal();
                 toast(tr('درایو فقط از فهرست برنامه حذف شد.', 'Removed from list.'), 'ok');
                 if (STATE.activeDriveId === drvId) STATE.activeDriveId = 0;
-                loadDashboard();
+                refreshFn();
               } catch (err2) {
                 toast(err2.message, 'err');
               }
@@ -1940,6 +2048,109 @@
     });
     $('dashViewAllArchiveBtn')?.addEventListener('click', () => switchView('archive'));
 
+    // This PC actions
+    $('thisPcRefreshBtn')?.addEventListener('click', () => loadThisPcView(true));
+    $('thisPcNativePickerBtn')?.addEventListener('click', async () => {
+      try {
+        const res = await api('/api/system/pick-folder', {
+          method: 'POST',
+          body: { title: tr('انتخاب درایو یا پوشه از This PC', 'Select Drive or Folder from This PC') },
+        });
+        if (res.status === 'picked' && res.path) {
+          const opened = await api('/api/system/drives/open', {
+            method: 'POST',
+            body: { path: res.path, display_name: res.info?.folder_name || undefined },
+          });
+          toast(
+            opened.created
+              ? tr('مسیر جدید اضافه شد.', 'Path added.')
+              : tr('این مسیر قبلاً ثبت شده بود و صفحهٔ آن باز شد.', 'Already registered — opened its page.'),
+            'ok',
+          );
+          await loadDashboard();
+          navigateToDrive(opened.slug);
+        } else if (res.status === 'unsupported_headless') {
+          toast(tr('پنجرهٔ بومی Windows در این محیط فعال نیست؛ از مرور پوشه‌ها یا مسیر دستی استفاده کنید.', 'Native Windows dialog unavailable in this environment.'), 'warn');
+        }
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
+
+    // Dedicated Per-Drive Page actions
+    $('driveBackThisPcBtn')?.addEventListener('click', () => switchView('this-pc'));
+    $('driveBrowseBtn')?.addEventListener('click', () => {
+      const p = STATE.driveDetail?.drive?.path || '';
+      if (p) openSubfolderBrowser(p);
+    });
+    $('driveRefreshBtn')?.addEventListener('click', async () => {
+      try {
+        await api('/api/drives/refresh', { method: 'POST' });
+        await loadDrivePage(STATE.activeDriveSlug);
+        toast(tr('اطلاعات درایو به‌روزرسانی شد.', 'Drive info refreshed.'), 'ok');
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
+    $('driveScanBtn')?.addEventListener('click', async () => {
+      const drvId = STATE.driveDetail?.drive?.id;
+      if (!drvId) return;
+      try {
+        await api('/api/scan/start', { method: 'POST', body: { drive_ids: [drvId], scan_type: 'full' } });
+        toast(tr('اسکن کامل این درایو آغاز شد.', 'Full drive scan started.'), 'ok');
+        pollTasksOnce();
+        setTimeout(() => loadDrivePage(STATE.activeDriveSlug), 700);
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
+    $('driveDeleteBtn')?.addEventListener('click', () => {
+      const drv = STATE.driveDetail?.drive;
+      if (!drv) return;
+      openModal(
+        tr('حذف درایو از فهرست برنامه', 'Remove Drive from List'),
+        `
+          <p style="margin-bottom:14px;">${tr('آیا مطمئن هستید که', 'Remove')} <strong>${esc(drv.display_name || drv.label)}</strong> ${tr('از برنامه حذف شود؟ هیچ فایلی روی هارد حذف نمی‌شود.', 'from the app? No files on disk will be deleted.')}</p>
+          <div class="btn-row">
+            <button type="button" class="btn btn-danger" id="confirmDrivePageDelBtn">${tr('بله، حذف کن', 'Yes, Remove')}</button>
+            <button type="button" class="btn" id="cancelDrivePageDelBtn">${tr('انصراف', 'Cancel')}</button>
+          </div>
+        `,
+      );
+      $('cancelDrivePageDelBtn')?.addEventListener('click', closeModal);
+      $('confirmDrivePageDelBtn')?.addEventListener('click', async () => {
+        try {
+          await api(`/api/drives/${drv.id}`, { method: 'DELETE' });
+          closeModal();
+          toast(tr('درایو از فهرست برنامه حذف شد.', 'Drive removed.'), 'ok');
+          await loadDashboard();
+          switchView('this-pc');
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      });
+    });
+    $('driveLocalSearchBtn')?.addEventListener('click', runDriveScopedSearch);
+    $('driveLocalSearchInput')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') runDriveScopedSearch();
+    });
+    document.querySelectorAll('#driveSubTabs .seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        STATE.driveTab = btn.getAttribute('data-drive-tab') || 'works';
+        document.querySelectorAll('#driveSubTabs .seg-btn').forEach((b) => {
+          b.classList.toggle('active', b === btn);
+        });
+        renderDriveSubTab();
+      });
+    });
+
+    window.addEventListener('hashchange', () => {
+      const route = parseRouteFromHash();
+      if (route.view !== STATE.view || (route.view === 'drive' && route.slug !== STATE.activeDriveSlug)) {
+        switchView(route.view, { skipHash: true, driveSlug: route.slug });
+      }
+    });
+
     // Archive actions
     $('archiveSearchBtn')?.addEventListener('click', runArchiveSearch);
     $('archiveSearchInput')?.addEventListener('keydown', (e) => {
@@ -2266,12 +2477,521 @@
     $('gpCancelBtn')?.addEventListener('click', () => dispatchGlobalCtrl('cancel'));
   }
 
+  // ===== IN-APP THIS PC VIEW =====
+  function driveTypeLabel(item) {
+    if (isRtlLang(STATE.lang)) return item.drive_type_label_fa || item.drive_type || '—';
+    return item.drive_type_label_en || item.drive_type || '—';
+  }
+
+  async function loadThisPcView(showToastOnDone = false) {
+    const notice = $('thisPcStatusNotice');
+    const grid = $('thisPcDrivesGrid');
+    const regGrid = $('thisPcRegisteredGrid');
+    if (grid) grid.innerHTML = `<div class="empty-state">${tr('در حال خواندن درایوهای واقعی سیستم...', 'Reading real system drives...')}</div>`;
+
+    try {
+      const [sysData, cardsData] = await Promise.all([
+        api('/api/system/drives'),
+        api('/api/drives/cards'),
+      ]);
+      STATE.systemDrivesData = sysData;
+      STATE.allCard = cardsData.all_card || null;
+      STATE.drives = Array.isArray(cardsData.drives) ? cardsData.drives : [];
+      renderSidebarDrives();
+
+      if (notice) {
+        if (sysData.message) {
+          notice.style.display = '';
+          notice.className = `notice ${sysData.source === 'error' ? 'danger' : 'warn'}`;
+          notice.textContent = sysData.message;
+        } else {
+          notice.style.display = 'none';
+        }
+      }
+
+      const detected = Array.isArray(sysData.drives) ? sysData.drives : [];
+      if ($('thisPcDetectedCount')) $('thisPcDetectedCount').textContent = `${detected.length} ${tr('درایو', detected.length === 1 ? 'drive' : 'drives')}`;
+      if (grid) {
+        if (!detected.length) {
+          grid.innerHTML = `<div class="empty-state">${
+            sysData.supported
+              ? tr('هیچ درایو فعالی شناسایی نشد. دکمهٔ تازه‌سازی را بزنید.', 'No active drives detected. Click Refresh.')
+              : tr('شناسایی خودکار PowerShell فقط در Windows 10/11 اجرا می‌شود. هیچ درایو ساختگی نمایش داده نمی‌شود.', 'PowerShell drive detection runs on Windows 10/11 only. No fake drives are shown.')
+          }</div>`;
+        } else {
+          grid.innerHTML = detected.map((d) => {
+            const pct = Math.max(0, Math.min(100, Number(d.used_pct || 0)));
+            const badgeCls = d.is_online ? (d.already_added ? 'badge-ok' : 'badge-neutral') : 'badge-warn';
+            const badgeText = !d.is_online
+              ? tr('آفلاین', 'Offline')
+              : d.already_added
+                ? tr('افزوده‌شده', 'Added')
+                : tr('جدید', 'New');
+            return `
+              <article class="drive-card ${d.is_online ? '' : 'is-offline'}" data-sys-drive-path="${esc(d.path)}" role="button" tabindex="0">
+                <div class="drive-card-head">
+                  <div style="min-width:0;">
+                    <div class="drive-card-title ltr-iso">${esc(d.device_id)} ${d.volume_name ? `· ${esc(d.volume_name)}` : ''}</div>
+                    <div class="drive-card-meta">${esc(driveTypeLabel(d))}${d.file_system ? ` · ${esc(d.file_system)}` : ''}</div>
+                  </div>
+                  <span class="status-badge ${badgeCls}"><span class="status-dot"></span>${esc(badgeText)}</span>
+                </div>
+                <div class="drive-progress-row">
+                  <div class="drive-progress-labels">
+                    <span class="ltr-iso">${d.total_bytes > 0 ? `${formatBytes(d.used_bytes)} / ${formatBytes(d.total_bytes)}` : '—'}</span>
+                    <span class="tabular ltr-iso">${pct}%</span>
+                  </div>
+                  <div class="drive-progress-track">
+                    <div class="drive-progress-fill ${pct >= 90 ? 'is-high' : ''}" style="width:${pct}%;"></div>
+                  </div>
+                </div>
+                <div class="drive-stats-grid">
+                  <div class="stat-line"><span class="k">${tr('فضای کل', 'Total')}</span><span class="v ltr-iso">${formatBytes(d.total_bytes)}</span></div>
+                  <div class="stat-line"><span class="k">${tr('فضای خالی', 'Free')}</span><span class="v ltr-iso">${formatBytes(d.free_bytes)}</span></div>
+                </div>
+                <div class="drive-card-actions">
+                  <button type="button" class="btn btn-primary btn-sm" data-sys-open="${esc(d.path)}">${d.already_added ? tr('باز کردن صفحهٔ درایو', 'Open Drive Page') : tr('افزودن و باز کردن', 'Add & Open')}</button>
+                  ${d.is_online ? `<button type="button" class="btn btn-secondary btn-sm" data-sys-browse="${esc(d.path)}">${tr('مرور پوشه‌ها', 'Browse Folders')}</button>` : ''}
+                </div>
+              </article>
+            `;
+          }).join('');
+
+          const openSysDrive = async (drivePath) => {
+            const meta = detected.find((x) => x.path === drivePath);
+            if (!meta) return;
+            try {
+              const res = await api('/api/system/drives/open', {
+                method: 'POST',
+                body: {
+                  path: meta.path,
+                  label: meta.device_id,
+                  display_name: meta.volume_name ? `${meta.volume_name} (${meta.device_id})` : meta.device_id,
+                  volume_name: meta.volume_name,
+                  drive_type: meta.drive_type,
+                  total_bytes: meta.total_bytes,
+                  free_bytes: meta.free_bytes,
+                },
+              });
+              toast(
+                res.created
+                  ? tr('درایو به آرشیو اضافه شد.', 'Drive added to archive.')
+                  : tr('درایو قبلاً ثبت شده بود؛ صفحهٔ آن باز شد.', 'Drive already registered — opened.'),
+                'ok',
+              );
+              await loadDashboard();
+              navigateToDrive(res.slug);
+            } catch (err) {
+              toast(err.message, 'err');
+            }
+          };
+
+          grid.querySelectorAll('[data-sys-drive-path]').forEach((el) => {
+            el.addEventListener('click', (e) => {
+              if (e.target.closest('button')) return;
+              openSysDrive(el.getAttribute('data-sys-drive-path') || '');
+            });
+            el.addEventListener('keydown', (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                openSysDrive(el.getAttribute('data-sys-drive-path') || '');
+              }
+            });
+          });
+          grid.querySelectorAll('[data-sys-open]').forEach((btn) => {
+            btn.addEventListener('click', (e) => {
+              e.stopPropagation();
+              openSysDrive(btn.getAttribute('data-sys-open') || '');
+            });
+          });
+          grid.querySelectorAll('[data-sys-browse]').forEach((btn) => {
+            btn.addEventListener('click', (e) => {
+              e.stopPropagation();
+              openSubfolderBrowser(btn.getAttribute('data-sys-browse') || '');
+            });
+          });
+        }
+      }
+
+      // Registered Archive Drives section (shows offline drives safely!)
+      if ($('thisPcRegisteredCount')) $('thisPcRegisteredCount').textContent = `${STATE.drives.length} ${tr('مورد', STATE.drives.length === 1 ? 'item' : 'items')}`;
+      if (regGrid) {
+        if (!STATE.drives.length) {
+          regGrid.innerHTML = `<div class="empty-state">${tr('هنوز درایو یا پوشه‌ای در برنامه ثبت نشده است.', 'No drives or folders registered yet.')}</div>`;
+        } else {
+          regGrid.innerHTML = STATE.drives.map((d) => buildDriveCardHtml(d, false)).join('');
+          bindDriveCardActions(regGrid, () => loadThisPcView(false));
+          regGrid.querySelectorAll('[data-drive-card]').forEach((el) => {
+            el.addEventListener('click', (e) => {
+              if (e.target.closest('button')) return;
+              navigateToDrive(el.getAttribute('data-drive-slug') || '');
+            });
+          });
+        }
+      }
+
+      if (showToastOnDone) {
+        toast(tr('فهرست درایوها تازه‌سازی شد.', 'Drives list refreshed.'), 'ok');
+      }
+    } catch (err) {
+      if (grid) grid.innerHTML = `<div class="notice danger">${esc(err.message)}</div>`;
+    }
+  }
+
+  // ===== INLINE SUBFOLDER BROWSER MODAL =====
+  async function openSubfolderBrowser(startPath) {
+    const loadDir = async (dirPath) => {
+      openModal(
+        tr('انتخاب پوشه داخل درایو', 'Pick Subfolder Inside Drive'),
+        `<div class="drive-card-meta">${tr('در حال خواندن پوشه‌ها...', 'Loading folders...')}</div>`,
+      );
+      try {
+        const res = await api(`/api/system/browse?path=${encodeURIComponent(dirPath)}`);
+        const parentBtn = res.parent_path
+          ? `<button type="button" class="btn btn-secondary btn-sm" id="subBrowseUpBtn">↑ ${tr('پوشهٔ بالاتر', 'Parent Folder')}</button>`
+          : '';
+        const listHtml = res.error
+          ? `<div class="notice warn" style="margin-top:10px;">${esc(res.error)}</div>`
+          : res.folders.length
+            ? `<div class="subfolder-list">${res.folders.map((f) => `
+                <div class="subfolder-row">
+                  <button type="button" class="subfolder-row-main" data-sub-enter="${esc(f.path)}">
+                    <span>📁 ${esc(f.name)}</span>
+                  </button>
+                  <button type="button" class="btn btn-primary btn-sm" data-sub-pick="${esc(f.path)}">${tr('انتخاب این پوشه', 'Select')}</button>
+                </div>
+              `).join('')}</div>`
+            : `<div class="empty-state" style="margin-top:10px;">${tr('زیرپوشه‌ای در این مسیر پیدا نشد.', 'No subfolders found here.')}</div>`;
+
+        $('modalBody').innerHTML = `
+          <div class="drive-card-meta mono-path ltr-iso" style="margin-bottom:10px;">${esc(res.current_path)}</div>
+          <div class="btn-row">
+            ${parentBtn}
+            ${res.is_online ? `<button type="button" class="btn btn-primary btn-sm" id="subBrowseSelectCurrentBtn">${tr('افزودن همین مسیر به آرشیو', 'Add Current Path')}</button>` : ''}
+          </div>
+          ${listHtml}
+        `;
+        $('subBrowseUpBtn')?.addEventListener('click', () => loadDir(res.parent_path));
+        $('subBrowseSelectCurrentBtn')?.addEventListener('click', async () => {
+          try {
+            const opened = await api('/api/system/drives/open', { method: 'POST', body: { path: res.current_path } });
+            closeModal();
+            toast(opened.created ? tr('پوشه اضافه شد.', 'Folder added.') : tr('قبلاً ثبت شده بود؛ صفحه باز شد.', 'Already registered — opened.'), 'ok');
+            await loadDashboard();
+            navigateToDrive(opened.slug);
+          } catch (err) {
+            toast(err.message, 'err');
+          }
+        });
+        $('modalBody').querySelectorAll('[data-sub-enter]').forEach((btn) => {
+          btn.addEventListener('click', () => loadDir(btn.getAttribute('data-sub-enter') || ''));
+        });
+        $('modalBody').querySelectorAll('[data-sub-pick]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const picked = btn.getAttribute('data-sub-pick') || '';
+            try {
+              const opened = await api('/api/system/drives/open', { method: 'POST', body: { path: picked } });
+              closeModal();
+              toast(opened.created ? tr('پوشه اضافه شد.', 'Folder added.') : tr('قبلاً ثبت شده بود؛ صفحه باز شد.', 'Already registered — opened.'), 'ok');
+              await loadDashboard();
+              navigateToDrive(opened.slug);
+            } catch (err) {
+              toast(err.message, 'err');
+            }
+          });
+        });
+      } catch (err) {
+        $('modalBody').innerHTML = `<div class="notice danger">${esc(err.message)}</div>`;
+      }
+    };
+    await loadDir(startPath);
+  }
+
+  // ===== DEDICATED PER-DRIVE PAGE (#/drive/D) =====
+  async function loadDrivePage(slug) {
+    if (!slug) {
+      switchView('this-pc');
+      return;
+    }
+    STATE.activeDriveSlug = slug;
+    const content = $('driveTabContent');
+    if (content) content.innerHTML = `<div class="empty-state">${tr('در حال بارگذاری اطلاعات این درایو...', 'Loading drive details...')}</div>`;
+    try {
+      const detail = await api(`/api/drives/by-key/${encodeURIComponent(slug)}/detail`);
+      STATE.driveDetail = detail;
+      STATE.activeDriveId = detail.drive.id;
+      const cardsData = await api('/api/drives/cards');
+      STATE.drives = Array.isArray(cardsData.drives) ? cardsData.drives : [];
+      STATE.allCard = cardsData.all_card || null;
+      renderSidebarDrives();
+      updateDriveContextLabel();
+      renderDrivePage();
+    } catch (err) {
+      STATE.driveDetail = null;
+      if ($('drivePageTitle')) $('drivePageTitle').textContent = tr('درایو یافت نشد', 'Drive Not Found');
+      if ($('drivePageSubtitle')) $('drivePageSubtitle').textContent = err.message;
+      if (content) content.innerHTML = `<div class="notice danger">${esc(err.message)}</div>`;
+    }
+  }
+
+  function renderDrivePage() {
+    const detail = STATE.driveDetail;
+    if (!detail) return;
+    const d = detail.drive;
+    const isOnline = d.is_online !== false;
+
+    const driveTitle = d.display_name || d.label || d.slug || STATE.activeDriveSlug;
+    setTopbarTitle(driveTitle);
+    const titleEl = $('drivePageTitle');
+    if (titleEl) {
+      titleEl.textContent = driveTitle;
+      titleEl.classList.toggle('ltr-iso', looksLikePathOrDrive(driveTitle));
+    }
+    const subEl = $('drivePageSubtitle');
+    if (subEl) {
+      subEl.textContent = d.path || '';
+      subEl.classList.toggle('ltr-iso', looksLikePathOrDrive(d.path));
+    }
+    if ($('driveHeroLetterPill')) $('driveHeroLetterPill').textContent = d.label || d.slug;
+
+    const onlinePill = $('driveHeroOnlinePill');
+    if (onlinePill) onlinePill.className = `hero-pill hero-status-pill ${isOnline ? '' : 'is-warn'}`;
+    if ($('driveHeroOnlineText')) $('driveHeroOnlineText').textContent = isOnline ? tr('آنلاین', 'Online') : tr('آفلاین', 'Offline');
+
+    const typePill = $('driveHeroTypePill');
+    if (typePill) {
+      if (d.drive_type) {
+        typePill.style.display = '';
+        typePill.textContent = d.drive_type;
+      } else {
+        typePill.style.display = 'none';
+      }
+    }
+
+    const offlineNotice = $('driveOfflineNotice');
+    if (offlineNotice) {
+      if (!isOnline) {
+        offlineNotice.style.display = '';
+        offlineNotice.textContent = tr(
+          'این درایو در حال حاضر متصل نیست («آفلاین»). تمام معلومات قبلی آن بدون حذف حفظ شده‌اند و پس از اتصال دوباره قابل اسکن است.',
+          'This drive is currently disconnected ("Offline"). All saved data is preserved and ready once reconnected.',
+        );
+      } else {
+        offlineNotice.style.display = 'none';
+      }
+    }
+
+    const scanBtn = $('driveScanBtn');
+    if (scanBtn) scanBtn.disabled = !isOnline;
+    const browseBtn = $('driveBrowseBtn');
+    if (browseBtn) browseBtn.disabled = !isOnline;
+
+    const pct = Math.max(0, Math.min(100, Number(d.used_pct || 0)));
+    if ($('driveHeroRingSlot')) $('driveHeroRingSlot').innerHTML = renderHeroRingSvg(pct);
+    if ($('driveHeroUsedVal')) $('driveHeroUsedVal').textContent = formatBytes(d.total_bytes > 0 ? d.used_bytes : d.indexed_bytes);
+    if ($('driveHeroTotalVal')) $('driveHeroTotalVal').textContent = `/ ${formatBytes(d.total_bytes)}`;
+    if ($('driveHeroPathLine')) $('driveHeroPathLine').textContent = d.path;
+    if ($('driveHeroFreeVal')) $('driveHeroFreeVal').textContent = formatBytes(d.free_bytes);
+    if ($('driveHeroIndexedVal')) $('driveHeroIndexedVal').textContent = formatBytes(d.indexed_bytes);
+    if ($('driveHeroLastScanVal')) $('driveHeroLastScanVal').textContent = formatDate(d.last_scan_at);
+
+    if ($('driveStatFoldersVal')) $('driveStatFoldersVal').textContent = String(d.folders_count || 0);
+    if ($('driveStatFilesSub')) $('driveStatFilesSub').textContent = `${d.files_count || 0} ${tr('فایل', d.files_count === 1 ? 'file' : 'files')}`;
+    if ($('driveStatWorksVal')) $('driveStatWorksVal').textContent = String(d.shows_count || 0);
+    if ($('driveStatMissingVal')) $('driveStatMissingVal').textContent = String(d.missing_count || 0);
+    if ($('driveStatDupesVal')) $('driveStatDupesVal').textContent = String(d.duplicate_count || 0);
+    if ($('driveStatErrorsSub')) $('driveStatErrorsSub').textContent = `${d.error_count || 0} ${tr('خطا', d.error_count === 1 ? 'error' : 'errors')}`;
+
+    const inp = $('driveLocalSearchInput');
+    if (inp) inp.placeholder = `${tr('جست‌وجو فقط در', 'Search only inside')} ${d.label || d.display_name}...`;
+
+    renderDriveSubTab();
+  }
+
+  async function runDriveScopedSearch() {
+    const detail = STATE.driveDetail;
+    if (!detail) return;
+    const q = ($('driveLocalSearchInput')?.value || '').trim();
+    STATE.driveSearchQuery = q;
+    if (!q) {
+      STATE.driveSearchItems = null;
+      renderDriveSubTab();
+      return;
+    }
+    try {
+      const res = await api(`/api/drives/${detail.drive.id}/search?q=${encodeURIComponent(q)}&limit=120`);
+      const matchedIds = new Set((res.results || []).map((r) => r.id));
+      STATE.driveSearchItems = detail.items.filter((it) => matchedIds.has(it.id));
+      STATE.driveTab = 'works';
+      document.querySelectorAll('#driveSubTabs .seg-btn').forEach((b) => {
+        b.classList.toggle('active', b.getAttribute('data-drive-tab') === 'works');
+      });
+      renderDriveSubTab();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  function renderDriveSubTab() {
+    const box = $('driveTabContent');
+    const detail = STATE.driveDetail;
+    if (!box || !detail) return;
+
+    if (STATE.driveTab === 'works') {
+      const list = STATE.driveSearchItems !== null ? STATE.driveSearchItems : detail.items;
+      if (!list.length) {
+        box.innerHTML = `<div class="empty-state">${
+          STATE.driveSearchQuery
+            ? tr('اثری با این جست‌وجو در این درایو پیدا نشد.', 'No matching works in this drive.')
+            : tr('هنوز اثری در این درایو ایندکس نشده است. اسکن کامل را بزنید.', 'No works indexed in this drive yet. Run a full scan.')
+        }</div>`;
+        return;
+      }
+      box.innerHTML = `<div class="poster-grid">${list.map((m) => {
+        const title = m.title_fa || m.title_en || tr('بدون نام', 'Untitled');
+        const imgUrl = m.poster_api_url || (m.poster_path ? `/api/media/${m.id}/poster-image` : '');
+        return `
+          <button type="button" class="poster-card" data-drive-media="${m.id}">
+            <div class="poster-frame">
+              ${imgUrl
+                ? `<img src="${esc(imgUrl)}" alt="${esc(title)}" loading="lazy" onerror="this.parentElement.insertAdjacentHTML('afterbegin', this.dataset.fallback); this.remove();" data-fallback="${esc(buildGeneratedCoverHtml(m))}" />`
+                : buildGeneratedCoverHtml(m)}
+              <div class="poster-hover-overlay">
+                <div class="poster-overlay-row">
+                  <span class="overlay-chip tabular">${m.file_count || 0} ${tr('فایل', 'files')}</span>
+                  ${m.missing_count > 0 ? `<span class="overlay-chip is-miss">${m.missing_count} ${tr('ناقص', 'miss')}</span>` : ''}
+                  ${m.duplicate_count > 0 ? `<span class="overlay-chip is-dup">${m.duplicate_count} ${tr('تکراری', 'dup')}</span>` : ''}
+                </div>
+              </div>
+            </div>
+            <div class="poster-body">
+              <div class="poster-title">${esc(title)}</div>
+              <div class="poster-meta">${esc(mediaTypeLabel(m.media_type))} · <span class="ltr-iso">${formatBytes(m.size_bytes)}</span></div>
+            </div>
+          </button>
+        `;
+      }).join('')}</div>`;
+      box.querySelectorAll('[data-drive-media]').forEach((el) => {
+        el.addEventListener('click', () => openMediaDetail(Number(el.getAttribute('data-drive-media'))));
+      });
+      return;
+    }
+
+    if (STATE.driveTab === 'folders') {
+      if (!detail.folders.length) {
+        box.innerHTML = `<div class="empty-state">${tr('پوشه‌ای در این درایو ایندکس نشده است.', 'No folders indexed in this drive.')}</div>`;
+        return;
+      }
+      box.innerHTML = `
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>${tr('پوشه', 'Folder')}</th>
+                <th>${tr('مسیر', 'Path')}</th>
+                <th>${tr('آثار', 'Works')}</th>
+                <th>${tr('فایل‌ها', 'Files')}</th>
+                <th>${tr('حجم', 'Size')}</th>
+                <th>${tr('وضعیت', 'Status')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${detail.folders.map((f) => `
+                <tr>
+                  <td><strong>${esc(f.folder_name)}</strong></td>
+                  <td class="mono-path ltr-iso">${esc(f.folder_path)}</td>
+                  <td class="tabular">${f.media_count}</td>
+                  <td class="tabular">${f.files_count}</td>
+                  <td class="ltr-iso tabular">${formatBytes(f.total_bytes)}</td>
+                  <td><span class="status-badge ${f.is_online ? 'badge-ok' : 'badge-warn'}">${f.is_online ? tr('آنلاین', 'Online') : tr('آفلاین', 'Offline')}</span></td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+      return;
+    }
+
+    if (STATE.driveTab === 'missing') {
+      if (!detail.missing_summary.length) {
+        box.innerHTML = `<div class="empty-state">${tr('قسمت یا فصل گم‌شده‌ای در این درایو پیدا نشد.', 'No missing episodes or chapters in this drive.')}</div>`;
+        return;
+      }
+      box.innerHTML = detail.missing_summary.map((m) => `
+        <div class="subfolder-row" style="margin-bottom:8px;">
+          <div style="min-width:0;">
+            <strong>${esc(m.title_fa || m.title_en)}</strong>
+            <div class="drive-card-meta">${m.seasons.map((s) => `S${String(s.season).padStart(2, '0')}: ${s.missing_episodes.slice(0, 20).join(', ')}`).join(' | ')}${m.missing_chapters > 0 ? ` (${m.missing_chapters} ${tr('فصل', 'ch')})` : ''}</div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" data-drive-media="${m.media_item_id}">${tr('نقشهٔ قسمت‌ها', 'Episode Map')}</button>
+        </div>
+      `).join('');
+      box.querySelectorAll('[data-drive-media]').forEach((el) => {
+        el.addEventListener('click', () => openMediaDetail(Number(el.getAttribute('data-drive-media'))));
+      });
+      return;
+    }
+
+    if (STATE.driveTab === 'dupes') {
+      if (!detail.duplicate_files.length) {
+        box.innerHTML = `<div class="empty-state">${tr('فایل تکراری در این درایو پیدا نشد.', 'No duplicate files in this drive.')}</div>`;
+        return;
+      }
+      box.innerHTML = `
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>${tr('اثر', 'Work')}</th>
+                <th>${tr('نام فایل', 'Filename')}</th>
+                <th>${tr('کیفیت', 'Quality')}</th>
+                <th>${tr('حجم', 'Size')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${detail.duplicate_files.map((f) => `
+                <tr>
+                  <td>${esc(f.title || '—')}</td>
+                  <td class="mono-path ltr-iso">${esc(f.filename)}</td>
+                  <td>${esc(f.parsed_quality || '—')}</td>
+                  <td class="ltr-iso tabular">${formatBytes(f.size_bytes)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+      return;
+    }
+
+    if (STATE.driveTab === 'errors') {
+      if (!detail.recent_errors.length) {
+        box.innerHTML = `<div class="empty-state">${tr('خطایی برای این درایو ثبت نشده است.', 'No scan errors recorded for this drive.')}</div>`;
+        return;
+      }
+      box.innerHTML = detail.recent_errors.map((e) => `
+        <div class="notice danger" style="margin-bottom:8px;">
+          <div class="mono-path ltr-iso" style="font-size:12px;margin-bottom:4px;">${esc(e.path)}</div>
+          <div>${esc(e.message)}</div>
+        </div>
+      `).join('');
+    }
+  }
+
   // ===== BOOT =====
   function init() {
     applyTheme(STATE.theme);
     applyLanguage(STATE.lang);
     bindEvents();
-    loadDashboard();
+    const initialRoute = parseRouteFromHash();
+    if (initialRoute.view !== 'dashboard') {
+      loadDashboard().finally(() => {
+        switchView(initialRoute.view, { skipHash: true, driveSlug: initialRoute.slug });
+      });
+    } else {
+      loadDashboard();
+    }
     loadSettingsView().catch(() => {});
     pollTasksOnce();
     STATE.pollTimer = setInterval(pollTasksOnce, 2500);

@@ -44,6 +44,18 @@
             </svg>
             <span class="nav-label" data-i18n-fa="آرشیو" data-i18n-en="Archive">آرشیو</span>
           </button>
+          <button type="button" class="nav-item" data-view="this-pc">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="4" width="20" height="12" rx="2"></rect>
+              <path d="M8 20h8M12 16v4"></path>
+            </svg>
+            <span class="nav-label" data-i18n-fa="این رایانه (This PC)" data-i18n-en="This PC">این رایانه (This PC)</span>
+          </button>
+        </div>
+
+        <div class="nav-group" id="sidebarDrivesGroup" style="display:none;">
+          <div class="nav-group-label" data-i18n-fa="درایوها" data-i18n-en="DRIVES">درایوها</div>
+          <div id="sidebarDrivesList" class="sidebar-drives-list"></div>
         </div>
 
         <div class="nav-group">
@@ -332,6 +344,138 @@
             <span class="section-hint" id="driveCountHint">0</span>
           </div>
           <div class="drive-cards-grid" id="driveCardsGrid"></div>
+        </section>
+
+        <!-- 1B. IN-APP THIS PC (Windows Real Drives) -->
+        <section class="view" id="view-this-pc">
+          <div class="page-head">
+            <div>
+              <h1 class="page-title" data-i18n-fa="این رایانه (This PC)" data-i18n-en="This PC">این رایانه (This PC)</h1>
+              <p class="page-subtitle" data-i18n-fa="تمام درایوهای واقعی سیستم (داخلی، USB، اکسترنال و شبکه) بدون هیچ دادهٔ ساختگی." data-i18n-en="All real system drives (internal, USB, external, and network) with zero mock data.">تمام درایوهای واقعی سیستم (داخلی، USB، اکسترنال و شبکه) بدون هیچ دادهٔ ساختگی.</p>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-secondary btn-sm" id="thisPcNativePickerBtn">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
+                </svg>
+                <span data-i18n-fa="انتخاب پوشه از پنجرهٔ ویندوز" data-i18n-en="Pick Folder (Windows Dialog)">انتخاب پوشه از پنجرهٔ ویندوز</span>
+              </button>
+              <button type="button" class="btn btn-primary btn-sm" id="thisPcRefreshBtn">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 12a9 9 0 1 1-3-6.7L21 8"></path>
+                  <path d="M21 3v5h-5"></path>
+                </svg>
+                <span data-i18n-fa="تازه‌سازی" data-i18n-en="Refresh">تازه‌سازی</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="thisPcStatusNotice" class="notice" style="display:none;"></div>
+
+          <div class="section-bar">
+            <h2 data-i18n-fa="درایوهای شناسایی‌شده در سیستم" data-i18n-en="Detected System Drives">درایوهای شناسایی‌شده در سیستم</h2>
+            <span class="section-hint" id="thisPcDetectedCount">0</span>
+          </div>
+          <div class="drive-cards-grid" id="thisPcDrivesGrid"></div>
+
+          <div class="section-bar">
+            <h2 data-i18n-fa="درایوهای ثبت‌شده در آرشیو" data-i18n-en="Registered Archive Drives">درایوهای ثبت‌شده در آرشیو</h2>
+            <span class="section-hint" id="thisPcRegisteredCount">0</span>
+          </div>
+          <div class="drive-cards-grid" id="thisPcRegisteredGrid"></div>
+        </section>
+
+        <!-- 1C. DEDICATED PER-DRIVE PAGE (#/drive/D) -->
+        <section class="view" id="view-drive">
+          <div class="page-head">
+            <div>
+              <h1 class="page-title" id="drivePageTitle">—</h1>
+              <p class="page-subtitle" id="drivePageSubtitle">—</p>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-secondary btn-sm" id="driveBackThisPcBtn" data-i18n-fa="بازگشت به This PC" data-i18n-en="Back to This PC">بازگشت به This PC</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="driveBrowseBtn" data-i18n-fa="انتخاب پوشه داخل این درایو" data-i18n-en="Pick Subfolder">انتخاب پوشه داخل این درایو</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="driveRefreshBtn" data-i18n-fa="تازه‌سازی" data-i18n-en="Refresh">تازه‌سازی</button>
+              <button type="button" class="btn btn-primary btn-sm" id="driveScanBtn" data-i18n-fa="اسکن کامل این درایو" data-i18n-en="Scan This Drive">اسکن کامل این درایو</button>
+            </div>
+          </div>
+
+          <div id="driveOfflineNotice" class="notice warn" style="display:none;"></div>
+
+          <div class="hero-bento">
+            <article class="hero-dark-card">
+              <div class="hero-glow" aria-hidden="true"></div>
+              <div class="hero-top-row">
+                <div class="hero-pills">
+                  <span class="hero-pill ltr-iso" id="driveHeroLetterPill">—</span>
+                  <span class="hero-pill hero-status-pill" id="driveHeroOnlinePill">
+                    <span class="status-dot"></span>
+                    <span id="driveHeroOnlineText">—</span>
+                  </span>
+                  <span class="hero-pill" id="driveHeroTypePill" style="display:none;">—</span>
+                </div>
+                <div class="hero-actions">
+                  <button type="button" class="btn btn-hero-ghost btn-sm" id="driveDeleteBtn" data-i18n-fa="حذف از برنامه" data-i18n-en="Remove">حذف از برنامه</button>
+                </div>
+              </div>
+              <div class="hero-main-row">
+                <div id="driveHeroRingSlot" class="hero-ring-slot"></div>
+                <div class="hero-metric-col">
+                  <div class="hero-metric-label" data-i18n-fa="فضای مصرف‌شده در این درایو" data-i18n-en="DRIVE STORAGE USAGE">فضای مصرف‌شده در این درایو</div>
+                  <div class="hero-metric-value">
+                    <span class="tabular" id="driveHeroUsedVal">0 B</span>
+                    <span class="hero-metric-total" id="driveHeroTotalVal">/ 0 B</span>
+                  </div>
+                  <div class="hero-metric-sub ltr-iso" id="driveHeroPathLine">—</div>
+                </div>
+              </div>
+              <div class="hero-stats-strip">
+                <div class="hero-strip-cell"><span class="k" data-i18n-fa="فضای خالی" data-i18n-en="Free Space">فضای خالی</span><span class="v ltr-iso tabular" id="driveHeroFreeVal">0 B</span></div>
+                <div class="hero-strip-cell"><span class="k" data-i18n-fa="حجم ایندکس‌شده" data-i18n-en="Indexed Size">حجم ایندکس‌شده</span><span class="v ltr-iso tabular" id="driveHeroIndexedVal">0 B</span></div>
+                <div class="hero-strip-cell"><span class="k" data-i18n-fa="آخرین اسکن" data-i18n-en="Last Scan">آخرین اسکن</span><span class="v" id="driveHeroLastScanVal">—</span></div>
+              </div>
+            </article>
+
+            <div class="mini-stats-grid">
+              <div class="mini-stat-card">
+                <div class="mini-stat-top"><span class="mini-stat-label" data-i18n-fa="پوشه‌ها" data-i18n-en="Folders">پوشه‌ها</span><span class="mini-stat-ico ico-purple" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg></span></div>
+                <div class="mini-stat-value tabular" id="driveStatFoldersVal">0</div>
+                <div class="mini-stat-sub" id="driveStatFilesSub">0 فایل</div>
+              </div>
+              <div class="mini-stat-card">
+                <div class="mini-stat-top"><span class="mini-stat-label" data-i18n-fa="آثار" data-i18n-en="Works">آثار</span><span class="mini-stat-ico ico-cyan" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="m10 9 5 3-5 3z"></path></svg></span></div>
+                <div class="mini-stat-value tabular" id="driveStatWorksVal">0</div>
+                <div class="mini-stat-sub" data-i18n-fa="فقط در این درایو" data-i18n-en="This drive only">فقط در این درایو</div>
+              </div>
+              <div class="mini-stat-card">
+                <div class="mini-stat-top"><span class="mini-stat-label" data-i18n-fa="قسمت‌های گم‌شده" data-i18n-en="Missing">قسمت‌های گم‌شده</span><span class="mini-stat-ico ico-warn" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 9v4M12 17h.01"></path><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"></path></svg></span></div>
+                <div class="mini-stat-value tabular" id="driveStatMissingVal">0</div>
+                <div class="mini-stat-sub" data-i18n-fa="قسمت یا فصل" data-i18n-en="Episodes/chapters">قسمت یا فصل</div>
+              </div>
+              <div class="mini-stat-card">
+                <div class="mini-stat-top"><span class="mini-stat-label" data-i18n-fa="تکراری‌ها و خطا" data-i18n-en="Dupes &amp; Errors">تکراری‌ها و خطا</span><span class="mini-stat-ico ico-err" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="8" y="8" width="12" height="12" rx="2"></rect><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"></path></svg></span></div>
+                <div class="mini-stat-value tabular" id="driveStatDupesVal">0</div>
+                <div class="mini-stat-sub" id="driveStatErrorsSub">0 خطا</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="drive-toolbar">
+              <div class="drive-search-wrap">
+                <input type="text" id="driveLocalSearchInput" class="input" placeholder="جست‌وجو فقط در این درایو..." />
+                <button type="button" class="btn btn-primary btn-sm" id="driveLocalSearchBtn" data-i18n-fa="جست‌وجو" data-i18n-en="Search">جست‌وجو</button>
+              </div>
+              <div class="seg-toggle" id="driveSubTabs" role="tablist" aria-label="Drive Sections">
+                <button type="button" class="seg-btn active" data-drive-tab="works" data-i18n-fa="آثار" data-i18n-en="Works">آثار</button>
+                <button type="button" class="seg-btn" data-drive-tab="folders" data-i18n-fa="پوشه‌ها" data-i18n-en="Folders">پوشه‌ها</button>
+                <button type="button" class="seg-btn" data-drive-tab="missing" data-i18n-fa="گم‌شده‌ها" data-i18n-en="Missing">گم‌شده‌ها</button>
+                <button type="button" class="seg-btn" data-drive-tab="dupes" data-i18n-fa="تکراری‌ها" data-i18n-en="Duplicates">تکراری‌ها</button>
+                <button type="button" class="seg-btn" data-drive-tab="errors" data-i18n-fa="خطاها" data-i18n-en="Errors">خطاها</button>
+              </div>
+            </div>
+            <div id="driveTabContent"></div>
+          </div>
         </section>
 
         <!-- 2. ARCHIVE -->

@@ -852,6 +852,8 @@ html[data-theme="dark"] .icon-moon { display: none; }
 }
 .hero-metric-total { font-size: 16px; font-weight: 500; color: var(--hero-muted); }
 .hero-metric-sub { margin-top: 6px; font-size: 12.5px; color: var(--hero-muted); }
+.hero-metric-sub.ltr-iso { display: block; text-align: right; }
+html[dir="ltr"] .hero-metric-sub.ltr-iso { text-align: left; }
 
 .hero-stats-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .hero-strip-cell {
@@ -1262,7 +1264,8 @@ html[dir="ltr"] .drive-card-title.ltr-iso { text-align: left; }
 .stat-line .v.ok { color: var(--ok); }
 .stat-line .v.warn { color: var(--warn); }
 .stat-line .v.danger { color: var(--danger); }
-.drive-card-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: auto; }
+.drive-card-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; }
+.drive-card-actions .btn-sm { padding: 0 10px; font-size: 12px; min-height: 32px; }
 
 /* ----- Side-by-Side Before/After Organizer Cards ----- */
 .org-diff-list { display: flex; flex-direction: column; gap: 12px; }
@@ -1531,3 +1534,143 @@ html[dir="ltr"] .drive-card-title.ltr-iso { text-align: left; }
   .cinema-poster-slot { width: 112px; }
   .lang-select { max-width: 88px; padding: 0 6px; font-size: 11.5px; }
 }
+
+/* ----- Sidebar Drives List & In-App This PC / Per-Drive Page ----- */
+.sidebar-drives-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sidebar-drive-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: start;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.sidebar-drive-item:hover {
+  background: var(--bg-hover);
+  color: var(--text-main);
+}
+.sidebar-drive-item.active {
+  background: var(--accent-soft);
+  color: var(--accent-solid);
+  border-color: var(--accent-border);
+}
+.sidebar-drive-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.sidebar-drive-label {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--bg-surface-soft);
+  border: 1px solid var(--border);
+  color: var(--text-main);
+  flex-shrink: 0;
+}
+.sidebar-drive-item.active .sidebar-drive-label {
+  background: var(--bg-surface);
+  border-color: var(--accent-border);
+  color: var(--accent-solid);
+}
+.sidebar-drive-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebar-drive-name.ltr-iso {
+  display: block;
+  max-width: 100%;
+  text-align: right;
+}
+html[dir="ltr"] .sidebar-drive-name.ltr-iso { text-align: left; }
+.page-title.ltr-iso,
+.page-subtitle.ltr-iso {
+  display: block;
+  text-align: right;
+}
+html[dir="ltr"] .page-title.ltr-iso,
+html[dir="ltr"] .page-subtitle.ltr-iso { text-align: left; }
+.sidebar-drive-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.sidebar-drive-dot.online { background: var(--ok); }
+.sidebar-drive-dot.offline { background: var(--warn); }
+
+.drive-card.is-offline {
+  opacity: 0.9;
+  border-style: dashed;
+}
+
+.drive-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.drive-search-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 240px;
+}
+.drive-search-wrap .input { flex: 1; min-width: 0; }
+
+.subfolder-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+  margin-top: 10px;
+}
+.subfolder-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-soft);
+}
+.subfolder-row-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  background: transparent;
+  border: none;
+  color: var(--text-main);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: start;
+  padding: 0;
+}
+.subfolder-row-main:hover { color: var(--accent-solid); }
+.subfolder-row-main span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

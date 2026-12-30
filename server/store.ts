@@ -20,6 +20,7 @@ import {
   parseMediaName,
   scoreCandidate,
 } from './metadata.ts';
+import { driveSlugFromPath, isDirectoryAccessible } from './picker.ts';
 import { findLocalPosterInFolder } from './posters.ts';
 import {
   clearTelegramVault,
@@ -73,6 +74,9 @@ export interface DriveRecord {
   is_custom: boolean;
   is_selected: boolean;
   is_airing?: boolean;
+  drive_type?: string;
+  volume_name?: string;
+  is_online?: boolean;
   total_bytes: number;
   free_bytes: number;
   scan_status: 'never_scanned' | 'scanning' | 'paused' | 'completed' | 'failed';
@@ -634,12 +638,18 @@ export class ArchiveStore {
       const totalBytes = d.total_bytes > 0 ? d.total_bytes : indexedBytes;
       const usedPct = totalBytes > 0 ? Math.min(100, Math.round((usedBytes / totalBytes) * 100)) : 0;
       const activeSess = this.sessions.find((s) => s.drive_id === d.id && (s.status === 'running' || s.status === 'paused'));
+      const isOnline = isDirectoryAccessible(d.path);
+      d.is_online = isOnline;
 
       return {
         id: d.id,
+        slug: driveSlugFromPath(d.path, d.id),
         label: d.label,
         path: d.path,
         display_name: d.display_name,
+        volume_name: d.volume_name || '',
+        drive_type: d.drive_type || '',
+        is_online: isOnline,
         media_hint: d.media_hint,
         is_airing: Boolean(d.is_airing),
         is_selected: d.is_selected,
@@ -665,9 +675,13 @@ export class ArchiveStore {
     const freeBytesAll = cards.reduce((a, c) => a + c.free_bytes, 0);
     const allCard = {
       id: 0,
+      slug: 'all',
       label: 'همه',
       path: '',
       display_name: 'جمع کل آرشیو',
+      volume_name: '',
+      drive_type: 'all',
+      is_online: cards.some((c) => c.is_online),
       media_hint: 'all',
       is_airing: false,
       is_selected: true,
@@ -1211,6 +1225,12 @@ export class ArchiveStore {
 
   refreshDriveMetrics(): DriveRecord[] {
     for (const d of this.drives) {
+      const online = isDirectoryAccessible(d.path);
+      d.is_online = online;
+      if (!online) {
+        // Keep last persisted disk capacity and indexed data when a drive is disconnected
+        continue;
+      }
       const space = getFsSpaceSync(d.path);
       if (space.total_bytes > 0) {
         d.total_bytes = space.total_bytes;
@@ -1220,6 +1240,267 @@ export class ArchiveStore {
     this.recomputeDriveStats();
     this.save();
     return this.drives;
+  }
+
+  upsertDriveFromSystem(opts: {
+    path: string;
+    label?: string;
+    display_name?: string;
+    volume_name?: string;
+    drive_type?: string;
+    total_bytes?: number;
+    free_bytes?: number;
+  }): { drive: DriveRecord; created: boolean; slug: string } {
+    const rawPath = String(opts.path || '').trim();
+    if (!rawPath) throw new Error('حرف یا مسیر درایو الزامی است.');
+
+    let cleanPath = rawPath;
+    if (/^[a-zA-Z]:?[\\/]?$/.test(rawPath)) {
+      cleanPath = `${rawPath[0].toUpperCase()}:\\`;
+    } else if (process.platform !== 'win32' && rawPath.startsWith('/')) {
+      cleanPath = path.resolve(rawPath);
+    }
+
+    const norm = (p: string) => p.replace(/[\\/]+$/, '').toLowerCase();
+    const existing = this.drives.find((d) => norm(d.path) === norm(cleanPath));
+    const online = isDirectoryAccessible(cleanPath);
+
+    if (existing) {
+      existing.is_online = online;
+      if (opts.volume_name != null && opts.volume_name.trim()) existing.volume_name = opts.volume_name.trim();
+      if (opts.drive_type != null && opts.drive_type.trim()) existing.drive_type = opts.drive_type.trim();
+      if (opts.display_name && (!existing.display_name || existing.display_name === existing.label)) {
+        existing.display_name = opts.display_name.trim();
+      }
+      if (online) {
+        const realTotal = Number(opts.total_bytes || 0);
+        const realFree = Number(opts.free_bytes || 0);
+        if (realTotal > 0) {
+          existing.total_bytes = Math.round(realTotal);
+          existing.free_bytes = Math.max(0, Math.round(realFree));
+        } else {
+          const sp = getFsSpaceSync(cleanPath);
+          if (sp.total_bytes > 0) {
+            existing.total_bytes = sp.total_bytes;
+            existing.free_bytes = sp.free_bytes;
+          }
+        }
+      }
+      this.save();
+      return { drive: existing, created: false, slug: driveSlugFromPath(existing.path, existing.id) };
+    }
+
+    const drive = this.addCustomDrive({
+      path: cleanPath,
+      label: opts.label,
+      display_name: opts.display_name,
+      select: true,
+    });
+    drive.is_online = online;
+    if (opts.volume_name?.trim()) drive.volume_name = opts.volume_name.trim();
+    if (opts.drive_type?.trim()) drive.drive_type = opts.drive_type.trim();
+    const realTotal = Number(opts.total_bytes || 0);
+    const realFree = Number(opts.free_bytes || 0);
+    if (realTotal > 0) {
+      drive.total_bytes = Math.round(realTotal);
+      drive.free_bytes = Math.max(0, Math.round(realFree));
+    }
+    this.save();
+    return { drive, created: true, slug: driveSlugFromPath(drive.path, drive.id) };
+  }
+
+  resolveDriveByKey(key: string | number): DriveRecord | null {
+    const raw = String(key ?? '').trim();
+    if (!raw) return null;
+    if (/^\d+$/.test(raw)) {
+      return this.drives.find((d) => d.id === Number(raw)) || null;
+    }
+    const lower = raw.toLowerCase().replace(/[\\/]+$/, '');
+    const letterMatch = lower.match(/^([a-z]):?$/);
+    if (letterMatch) {
+      const targetLetter = `${letterMatch[1]}:`;
+      return (
+        this.drives.find(
+          (d) => d.label.toLowerCase() === targetLetter || d.path.toLowerCase().startsWith(targetLetter),
+        ) || null
+      );
+    }
+    return (
+      this.drives.find(
+        (d) =>
+          driveSlugFromPath(d.path, d.id).toLowerCase() === lower ||
+          d.path.replace(/[\\/]+$/, '').toLowerCase() === lower ||
+          d.label.replace(/:$/, '').toLowerCase() === lower,
+      ) || null
+    );
+  }
+
+  getDriveDetail(key: string | number) {
+    const drv = this.resolveDriveByKey(key);
+    if (!drv) throw new Error('درایو مورد نظر یافت نشد.');
+
+    const allCards = this.getIndependentDriveCards();
+    const card = allCards.drives.find((c) => c.id === drv.id)!;
+    const driveFiles = this.files.filter((f) => f.drive_id === drv.id);
+
+    // Folders scoped strictly to this drive
+    const folderMap = new Map<
+      string,
+      {
+        folder_path: string;
+        folder_name: string;
+        files_count: number;
+        total_bytes: number;
+        media_ids: Set<number>;
+        duplicate_count: number;
+      }
+    >();
+    for (const f of driveFiles) {
+      const fp = f.folder_path || drv.path;
+      let entry = folderMap.get(fp);
+      if (!entry) {
+        entry = {
+          folder_path: fp,
+          folder_name: fp.split(/[\\/]/).filter(Boolean).pop() || fp,
+          files_count: 0,
+          total_bytes: 0,
+          media_ids: new Set<number>(),
+          duplicate_count: 0,
+        };
+        folderMap.set(fp, entry);
+      }
+      entry.files_count += 1;
+      entry.total_bytes += f.size_bytes;
+      entry.media_ids.add(f.media_item_id);
+      if (f.is_duplicate) entry.duplicate_count += 1;
+    }
+
+    const folders = Array.from(folderMap.values())
+      .map((x) => ({
+        folder_path: x.folder_path,
+        folder_name: x.folder_name,
+        files_count: x.files_count,
+        total_bytes: x.total_bytes,
+        media_count: x.media_ids.size,
+        duplicate_count: x.duplicate_count,
+        is_online: isDirectoryAccessible(x.folder_path),
+      }))
+      .sort((a, b) => a.folder_name.localeCompare(b.folder_name, 'en', { sensitivity: 'base' }));
+
+    // Media items scoped strictly to files on this drive
+    const mediaIds = new Set(driveFiles.map((f) => f.media_item_id));
+    const items: Array<{
+      id: number;
+      title_en: string;
+      title_fa: string;
+      media_type: string;
+      year: number | null;
+      poster_path: string | null;
+      file_count: number;
+      size_bytes: number;
+      missing_count: number;
+      missing_summary: string;
+      duplicate_count: number;
+      qualities: string[];
+      folder_path: string;
+      completeness_status: string;
+      drive_label: string;
+    }> = [];
+    const missingSummary: Array<{
+      media_item_id: number;
+      title_en: string;
+      title_fa: string;
+      media_type: string;
+      missing_episodes: number;
+      missing_chapters: number;
+      seasons: Array<{ season: number; missing_episodes: number[]; present_count: number }>;
+    }> = [];
+
+    for (const mid of mediaIds) {
+      const m = this.mediaItems.find((x) => x.id === mid);
+      if (!m) continue;
+      const mDriveFiles = driveFiles.filter((f) => f.media_item_id === mid);
+      const analysis = analyzeEpisodesForItem(m, mDriveFiles);
+      const missingCh = analysis.chapters?.missing_chapters.length || 0;
+      const missingTotal = analysis.total_missing_episodes + missingCh;
+      const dupCount = mDriveFiles.filter((f) => f.is_duplicate).length;
+      const sizeBytes = mDriveFiles.reduce((a, b) => a + b.size_bytes, 0);
+      const missingSeasons = analysis.seasons
+        .filter((s) => s.missing_episodes.length > 0)
+        .map((s) => ({
+          season: s.season,
+          missing_episodes: s.missing_episodes,
+          present_count: s.present_count,
+        }));
+      const missingText = missingSeasons.length
+        ? missingSeasons.map((s) => `S${String(s.season).padStart(2, '0')}: ${s.missing_episodes.slice(0, 12).join(', ')}`).join(' | ')
+        : missingCh > 0
+          ? `${missingCh} فصل`
+          : '';
+
+      items.push({
+        id: m.id,
+        title_en: m.title_en,
+        title_fa: m.title_fa,
+        media_type: m.media_type,
+        year: m.year,
+        poster_path: m.poster_path,
+        file_count: mDriveFiles.length,
+        size_bytes: sizeBytes,
+        missing_count: missingTotal,
+        missing_summary: missingText,
+        duplicate_count: dupCount,
+        qualities: analysis.qualities,
+        folder_path: mDriveFiles[0]?.folder_path || m.primary_folder_path,
+        completeness_status: missingTotal > 0 ? 'incomplete' : 'complete_so_far',
+        drive_label: drv.label,
+      });
+
+      if (missingTotal > 0) {
+        missingSummary.push({
+          media_item_id: m.id,
+          title_en: m.title_en,
+          title_fa: m.title_fa,
+          media_type: m.media_type,
+          missing_episodes: analysis.total_missing_episodes,
+          missing_chapters: missingCh,
+          seasons: missingSeasons,
+        });
+      }
+    }
+
+    items.sort((a, b) => (a.title_en || a.title_fa).localeCompare(b.title_en || b.title_fa, 'en', { sensitivity: 'base' }));
+
+    const duplicateFiles = driveFiles
+      .filter((f) => f.is_duplicate)
+      .map((f) => {
+        const m = this.mediaItems.find((x) => x.id === f.media_item_id);
+        return {
+          id: f.id,
+          media_item_id: f.media_item_id,
+          title: m?.title_fa || m?.title_en || '',
+          filename: f.filename,
+          path: f.path,
+          size_bytes: f.size_bytes,
+          parsed_season: f.parsed_season,
+          parsed_episode: f.parsed_episode,
+          parsed_quality: f.parsed_quality,
+          duplicate_group: f.duplicate_group,
+        };
+      });
+
+    return {
+      drive: card,
+      folders,
+      items,
+      missing_summary: missingSummary,
+      duplicate_files: duplicateFiles,
+      recent_errors: this.errors.filter((e) => e.drive_id === drv.id).slice(0, 100),
+      sessions: this.sessions
+        .filter((s) => s.drive_id === drv.id)
+        .slice(0, 15)
+        .map((s) => ({ ...s, pending_dirs: undefined, seen_paths: undefined })),
+    };
   }
 
   getDriveReport(driveId: number) {
@@ -1464,7 +1745,8 @@ export class ArchiveStore {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.recordScanError(drv, sess, rootResolved, `دسترسی به مسیر اصلی ممکن نشد: ${msg}`);
+      drv.is_online = false;
+      this.recordScanError(drv, sess, rootResolved, `درایو آفلاین است یا دسترسی به مسیر اصلی ممکن نشد (اطلاعات ذخیره‌شده پاک نشد): ${msg}`);
       sess.status = 'failed';
       sess.finished_at = nowIso();
       drv.scan_status = 'failed';
@@ -1475,6 +1757,7 @@ export class ArchiveStore {
       return;
     }
 
+    drv.is_online = true;
     // Refresh real disk capacity when available
     const space = await getFsSpaceAsync(rootResolved);
     if (space.total_bytes > 0) {

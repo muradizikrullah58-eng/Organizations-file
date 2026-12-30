@@ -16,8 +16,10 @@ import { APP_NAME, APP_VERSION, MEDIA_TYPES } from './server/config.ts';
 import { analyzeEpisodesForItem } from './server/episodes.ts';
 import { compactKey, parseMediaName } from './server/metadata.ts';
 import {
+  detectSystemDrives,
   inspectDirectoryOnDisk,
   isNativePickerAvailable,
+  listSubfoldersOnDisk,
   openNativeThisPcDialog,
 } from './server/picker.ts';
 import { appendAppLog, redactSecrets } from './server/persistence.ts';
@@ -217,6 +219,22 @@ app.get('/api/drives/:driveId/report', (req: Request, res: Response) => {
   } catch (err) {
     res.status(404).json({ detail: (err as Error).message });
   }
+});
+
+app.get('/api/drives/by-key/:key/detail', (req: Request, res: Response) => {
+  try {
+    res.json(store.getDriveDetail(String(req.params.key || '')));
+  } catch (err) {
+    res.status(404).json({ detail: (err as Error).message });
+  }
+});
+
+app.get('/api/drives/:driveId/search', (req: Request, res: Response) => {
+  const driveId = Number(req.params.driveId);
+  const q = String(req.query.q || '');
+  const mediaType = String(req.query.media_type || '');
+  const limit = req.query.limit ? Number(req.query.limit) : 100;
+  res.json(store.search(q, { mediaType, driveId, limit }));
 });
 
 // --- Folders & Multi-Folder Episode Linking ---
@@ -599,12 +617,54 @@ app.post('/api/parse-test', (req: Request, res: Response) => {
   res.json(parseMediaName(name, isFile));
 });
 
-// --- System Capabilities & This PC Picker ---
+// --- System Capabilities, In-App This PC Drives & Subfolder Browser ---
 app.get('/api/system/capabilities', (_req: Request, res: Response) => {
   res.json({
     native_picker_available: isNativePickerAvailable(),
     platform: process.platform,
   });
+});
+
+app.get('/api/system/drives', async (_req: Request, res: Response) => {
+  const detected = await detectSystemDrives();
+  const norm = (p: string) => p.replace(/[\\/]+$/, '').toLowerCase();
+  const annotated = detected.drives.map((drv) => {
+    const existing = store.drives.find((d) => norm(d.path) === norm(drv.path));
+    return {
+      ...drv,
+      already_added: Boolean(existing),
+      existing_drive_id: existing ? existing.id : null,
+      existing_slug: existing ? drv.slug : null,
+      registered_shows_count: existing ? existing.total_media_items : 0,
+      registered_files_count: existing ? existing.total_files : 0,
+    };
+  });
+  res.json({
+    ...detected,
+    drives: annotated,
+  });
+});
+
+app.post('/api/system/drives/open', (req: Request, res: Response) => {
+  try {
+    const result = store.upsertDriveFromSystem({
+      path: String(req.body?.path || ''),
+      label: req.body?.label ? String(req.body.label) : undefined,
+      display_name: req.body?.display_name ? String(req.body.display_name) : undefined,
+      volume_name: req.body?.volume_name ? String(req.body.volume_name) : undefined,
+      drive_type: req.body?.drive_type ? String(req.body.drive_type) : undefined,
+      total_bytes: req.body?.total_bytes ? Number(req.body.total_bytes) : undefined,
+      free_bytes: req.body?.free_bytes ? Number(req.body.free_bytes) : undefined,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
+  }
+});
+
+app.get('/api/system/browse', (req: Request, res: Response) => {
+  const rawPath = String(req.query.path || '').trim();
+  res.json(listSubfoldersOnDisk(rawPath));
 });
 
 app.post('/api/system/pick-folder', async (req: Request, res: Response) => {

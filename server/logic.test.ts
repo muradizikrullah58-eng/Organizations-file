@@ -26,10 +26,14 @@ import {
   scanLocalReleases,
 } from './releases';
 import {
+  buildWindowsLogicalDisksPowerShellCommand,
   buildWindowsThisPcPowerShellCommand,
+  driveSlugFromPath,
   extractDriveLabel,
   inspectDirectoryOnDisk,
   isDriveRootPath,
+  listSubfoldersOnDisk,
+  parseWindowsLogicalDisksJson,
 } from './picker';
 
 function withTempEnv(fn: (ctx: { tmpRoot: string; dataDir: string }) => void | Promise<void>) {
@@ -971,3 +975,113 @@ test('FFmpeg engine renders preview PNG and burns Persian SRT + logo without alt
     assert.deepEqual(fs.readFileSync(srcVideo), origBytes, 'Original video must never be modified');
   }));
 
+test('Win32_LogicalDisk parser handles internal, USB, network drives and single-object JSON', () => {
+  const cmd = buildWindowsLogicalDisksPowerShellCommand();
+  assert.ok(cmd.includes('Get-CimInstance Win32_LogicalDisk'));
+  assert.ok(cmd.includes('ConvertTo-Json'));
+
+  const psDialog = buildWindowsThisPcPowerShellCommand('Pick Folder');
+  assert.ok(psDialog.includes('TopMost'));
+  assert.ok(psDialog.includes('FolderBrowserDialog'));
+  assert.ok(psDialog.includes('MyComputer'));
+
+  const single = parseWindowsLogicalDisksJson(JSON.stringify({
+    DeviceID: 'd:',
+    VolumeName: 'Anime Disk',
+    DriveType: 3,
+    Size: 1_000_000_000_000,
+    FreeSpace: 400_000_000_000,
+    FileSystem: 'NTFS',
+  }));
+  assert.equal(single.length, 1);
+  assert.equal(single[0].device_id, 'D:');
+  assert.equal(single[0].slug, 'D');
+  assert.equal(single[0].used_pct, 60);
+  assert.equal(single[0].drive_type, 'fixed');
+  assert.equal(single[0].is_online, true);
+
+  const multi = parseWindowsLogicalDisksJson(JSON.stringify([
+    { DeviceID: 'E:', VolumeName: 'USB Stick', DriveType: 2, Size: 64_000_000_000, FreeSpace: 32_000_000_000, FileSystem: 'exFAT' },
+    { DeviceID: 'Z:', VolumeName: 'NAS Archive', DriveType: 4, Size: 2_000_000_000_000, FreeSpace: 500_000_000_000, FileSystem: 'NTFS' },
+  ]));
+  assert.equal(multi.length, 2);
+  assert.equal(multi[0].drive_type, 'removable');
+  assert.equal(multi[1].drive_type, 'network');
+  assert.equal(driveSlugFromPath('D:\\'), 'D');
+});
+
+test('inspectDirectoryOnDisk has no 500-file cap and no depth limit', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'smam-nolimit-'));
+  try {
+    const deepDir = path.join(tmpRoot, 'L1', 'L2', 'L3', 'L4', 'L5');
+    fs.mkdirSync(deepDir, { recursive: true });
+    for (let i = 1; i <= 520; i++) {
+      const target = i === 520 ? deepDir : tmpRoot;
+      fs.writeFileSync(path.join(target, `Show.S01E${String(i).padStart(4, '0')}.mkv`), 'x');
+    }
+    const info = inspectDirectoryOnDisk(tmpRoot);
+    assert.equal(info.file_count, 520, 'Must index all 520 files including level-5 deep folder');
+    const browse = listSubfoldersOnDisk(tmpRoot);
+    assert.equal(browse.is_online, true);
+    assert.equal(browse.folders.length, 1);
+    assert.equal(browse.folders[0].name, 'L1');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Per-drive pages isolate data strictly, prevent duplicate adds, and preserve offline drives', () =>
+  withTempEnv(({ tmpRoot, dataDir }) => {
+    const driveD = path.join(tmpRoot, 'DriveD');
+    const driveE = path.join(tmpRoot, 'DriveE');
+    fs.mkdirSync(path.join(driveD, 'Solo Leveling'), { recursive: true });
+    fs.mkdirSync(path.join(driveE, 'One Piece'), { recursive: true });
+    fs.writeFileSync(path.join(driveD, 'Solo Leveling', 'Solo.Leveling.S01E01.mkv'), 'ep1');
+    fs.writeFileSync(path.join(driveD, 'Solo Leveling', 'Solo.Leveling.S01E03.mkv'), 'ep3'); // ep2 missing on D
+    fs.writeFileSync(path.join(driveE, 'One Piece', 'One.Piece.S01E01.mkv'), 'op1');
+
+    const store = new ArchiveStore({ dataDir });
+    const first = store.upsertDriveFromSystem({ path: driveD, label: 'D:', display_name: 'Anime D' });
+    assert.equal(first.created, true);
+    const repeat = store.upsertDriveFromSystem({ path: driveD, label: 'D:' });
+    assert.equal(repeat.created, false, 'Must not duplicate already added drive');
+    assert.equal(store.drives.length, 1);
+
+    const second = store.upsertDriveFromSystem({ path: driveE, label: 'E:', display_name: 'Anime E' });
+    assert.equal(second.created, true);
+
+    store.importPickedDrive({
+      folder_path: driveD,
+      files: [
+        { name: 'Solo.Leveling.S01E01.mkv', size_bytes: 100, relative_path: 'Solo Leveling/Solo.Leveling.S01E01.mkv' },
+        { name: 'Solo.Leveling.S01E03.mkv', size_bytes: 100, relative_path: 'Solo Leveling/Solo.Leveling.S01E03.mkv' },
+      ],
+    });
+    store.importPickedDrive({
+      folder_path: driveE,
+      files: [
+        { name: 'One.Piece.S01E01.mkv', size_bytes: 200, relative_path: 'One Piece/One.Piece.S01E01.mkv' },
+      ],
+    });
+
+    const detailD = store.getDriveDetail('D');
+    assert.equal(detailD.items.length, 1);
+    assert.equal(detailD.drive.files_count, 2);
+    assert.equal(detailD.drive.missing_count, 1);
+    assert.equal(detailD.drive.is_online, true);
+
+    const detailE = store.getDriveDetail('E');
+    assert.equal(detailE.items.length, 1);
+    assert.equal(detailE.drive.files_count, 1);
+    assert.equal(detailE.drive.missing_count, 0);
+
+    // Disconnect Drive D physically — data must stay preserved and marked offline!
+    fs.rmSync(driveD, { recursive: true, force: true });
+    store.refreshDriveMetrics();
+
+    const reloaded = new ArchiveStore({ dataDir });
+    const offlineD = reloaded.getDriveDetail('D');
+    assert.equal(offlineD.drive.is_online, false, 'Disconnected drive must show offline');
+    assert.equal(offlineD.drive.files_count, 2, 'Offline drive data must be preserved');
+    assert.equal(offlineD.items.length, 1);
+  }));
