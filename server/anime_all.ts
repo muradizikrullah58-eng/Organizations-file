@@ -1,4 +1,6 @@
-import { cleanPathTail, parseMediaName, scoreCandidate } from './metadata.ts';
+import fs from 'node:fs';
+import path from 'node:path';
+import { parseMediaName, scoreCandidate } from './metadata.ts';
 import type { ArchiveStore } from './store.ts';
 
 export const DEFAULT_TELEGRAM_CHANNELS: string[] = [
@@ -214,49 +216,127 @@ export function checkMissingMarvelDc(
 }
 
 export function buildSortByYearPlan(store: ArchiveStore) {
-  return store.mediaItems.map((m) => ({
-    id: m.id,
-    title: m.title_en || m.title_fa,
-    current_folder: m.primary_folder_path,
-    year: m.year,
-    target_folder: m.year
-      ? `${cleanPathTail(m.primary_folder_path)}\\..`
-      : null,
-    suggested_bucket: m.year ? `[${m.year}]` : 'نامشخص (نیاز به جست‌وجوی آنلاین)',
-    can_sort: Boolean(m.year),
-  }));
+  return store.mediaItems.map((m) => {
+    const folder = m.primary_folder_path || '';
+    const targetFolder = m.year && folder
+      ? path.join(path.dirname(folder), String(m.year), path.basename(folder))
+      : null;
+    return {
+      id: m.id,
+      title: m.title_en || m.title_fa,
+      current_folder: folder,
+      year: m.year,
+      target_folder: targetFolder,
+      suggested_bucket: m.year ? `[${m.year}]` : 'نامشخص (نیاز به جست‌وجوی آنلاین)',
+      can_sort: Boolean(m.year && folder),
+    };
+  });
 }
 
-export function buildCleanDownloadsPlan() {
-  const sampleFiles = [
-    { name: 'Cang.Yuan.Tu.S01E04.1080p.mkv', size_bytes: 420 * 1024 * 1024, status: 'good' as const, reason: 'فایل سالم و کامل' },
-    { name: 'One_Piece_1120.mp4.part', size_bytes: 18 * 1024 * 1024, status: 'broken' as const, reason: 'پسوند ناتمام (.part)' },
-    { name: 'Black.Clover.S02E02.mkv', size_bytes: 0, status: 'broken' as const, reason: 'حجم صفر بایت' },
-    { name: 'Cang.Yuan.Tu.S01E03.1080p.mkv', size_bytes: 430 * 1024 * 1024, status: 'duplicate' as const, reason: 'محتوای مشابه در آرشیو موجود است' },
-    { name: 'Solo_Leveling_Ch_004.cbz', size_bytes: 31 * 1024 * 1024, status: 'good' as const, reason: 'آرشیو مانهوای سالم' },
-  ];
+const INCOMPLETE_EXTS = new Set(['.part', '.crdownload', '.tmp', '.download', '.partial', '.aria2']);
+
+export function buildCleanDownloadsPlan(store?: ArchiveStore, folderOverride?: string) {
+  const targetFolder = String(folderOverride || store?.settings?.incoming_folder || '').trim();
+  if (!targetFolder) {
+    return {
+      folder: '',
+      available: false,
+      message: 'مسیر پوشه دانلودها هنوز تنظیم نشده است. مسیر را در تنظیمات یا کادر بالا وارد کنید.',
+      summary: { total: 0, good: 0, broken: 0, duplicate: 0 },
+      files: [] as Array<{ name: string; path: string; size_bytes: number; status: 'good' | 'broken' | 'duplicate'; reason: string }>,
+    };
+  }
+  const resolved = path.resolve(targetFolder);
+  if (!fs.existsSync(resolved)) {
+    return {
+      folder: resolved,
+      available: false,
+      message: `پوشه دانلودها پیدا نشد: ${resolved}`,
+      summary: { total: 0, good: 0, broken: 0, duplicate: 0 },
+      files: [] as Array<{ name: string; path: string; size_bytes: number; status: 'good' | 'broken' | 'duplicate'; reason: string }>,
+    };
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(resolved);
+    if (!stat.isDirectory()) {
+      return {
+        folder: resolved,
+        available: false,
+        message: `مسیر انتخاب‌شده پوشه نیست: ${resolved}`,
+        summary: { total: 0, good: 0, broken: 0, duplicate: 0 },
+        files: [],
+      };
+    }
+  } catch (err) {
+    return {
+      folder: resolved,
+      available: false,
+      message: err instanceof Error ? err.message : String(err),
+      summary: { total: 0, good: 0, broken: 0, duplicate: 0 },
+      files: [],
+    };
+  }
+
+  const indexedNames = new Set((store?.files || []).map((f) => f.filename.toLowerCase()));
+  const results: Array<{ name: string; path: string; size_bytes: number; status: 'good' | 'broken' | 'duplicate'; reason: string }> = [];
+
+  const stack = [resolved];
+  while (stack.length > 0) {
+    const cur = stack.shift()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) {
+        stack.push(full);
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      let sizeBytes = 0;
+      try {
+        sizeBytes = fs.statSync(full).size;
+      } catch {
+        continue;
+      }
+      const ext = path.extname(ent.name).toLowerCase();
+      if (INCOMPLETE_EXTS.has(ext)) {
+        results.push({ name: ent.name, path: full, size_bytes: sizeBytes, status: 'broken', reason: `پسوند ناتمام (${ext})` });
+      } else if (sizeBytes === 0) {
+        results.push({ name: ent.name, path: full, size_bytes: sizeBytes, status: 'broken', reason: 'حجم صفر بایت' });
+      } else if (indexedNames.has(ent.name.toLowerCase())) {
+        results.push({ name: ent.name, path: full, size_bytes: sizeBytes, status: 'duplicate', reason: 'فایلی با همین نام در آرشیو موجود است' });
+      } else {
+        results.push({ name: ent.name, path: full, size_bytes: sizeBytes, status: 'good', reason: 'فایل سالم (فقط بررسی شد، چیزی حذف نشده)' });
+      }
+    }
+  }
+
   return {
+    folder: resolved,
+    available: true,
+    message: results.length ? '' : 'فایلی در پوشه دانلودها پیدا نشد.',
     summary: {
-      total: sampleFiles.length,
-      good: sampleFiles.filter((f) => f.status === 'good').length,
-      broken: sampleFiles.filter((f) => f.status === 'broken').length,
-      duplicate: sampleFiles.filter((f) => f.status === 'duplicate').length,
+      total: results.length,
+      good: results.filter((f) => f.status === 'good').length,
+      broken: results.filter((f) => f.status === 'broken').length,
+      duplicate: results.filter((f) => f.status === 'duplicate').length,
     },
-    files: sampleFiles,
+    files: results,
   };
 }
 
 export function buildFixNamesPlan(store: ArchiveStore) {
-  const candidates = [
-    ...store.mediaItems.map((m) => ({
-      id: m.id as number | null,
-      old_name: m.primary_folder_path.split(/[\\/]/).filter(Boolean).pop() || m.title_en,
-      path: m.primary_folder_path,
-      source: 'archive',
-    })),
-    { id: null, old_name: 'Demon Slayer&زیرنویس اضافه شد [2024]', path: 'D:\\Anime\\Demon Slayer&زیرنویس اضافه شد [2024]', source: 'sample' },
-    { id: null, old_name: 'DAVID.2025.720p.WEB-DL.x264@Filiimokam', path: 'E:\\Archive\\Movies\\DAVID.2025.720p.WEB-DL.x264@Filiimokam', source: 'sample' },
-  ];
+  const candidates = store.mediaItems.map((m) => ({
+    id: m.id as number | null,
+    old_name: path.basename(m.primary_folder_path || '') || m.title_en,
+    path: m.primary_folder_path,
+    source: 'archive' as const,
+  }));
 
   const items = candidates
     .map((c) => {

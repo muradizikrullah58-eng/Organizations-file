@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { execFile } from 'node:child_process';
 import express, { type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
@@ -19,6 +20,7 @@ import {
   isNativePickerAvailable,
   openNativeThisPcDialog,
 } from './server/picker.ts';
+import { appendAppLog, redactSecrets } from './server/persistence.ts';
 import { searchPosterCandidates } from './server/posters.ts';
 import {
   GITHUB_ACTIONS_URL,
@@ -30,6 +32,7 @@ import {
   resolveSafeReleaseFile,
   scanLocalReleases,
 } from './server/releases.ts';
+import { createLocalOriginGuard, securityHeadersMiddleware } from './server/security.ts';
 import { ArchiveStore, type OrganizerPlanItem, type PickedFileInput } from './server/store.ts';
 
 const candidateRoots = [
@@ -47,6 +50,18 @@ const PUBLIC_ASSETS_DIR = path.resolve(APP_ROOT, 'public', 'assets');
 const app = express();
 const store = new ArchiveStore();
 
+process.on('uncaughtException', (err) => {
+  appendAppLog(store.dataDir, 'ERROR', 'uncaughtException', err.stack || err.message);
+  console.error('[FATAL] uncaughtException:', redactSecrets(err.message));
+});
+process.on('unhandledRejection', (reason) => {
+  const msg = reason instanceof Error ? (reason.stack || reason.message) : String(reason);
+  appendAppLog(store.dataDir, 'ERROR', 'unhandledRejection', msg);
+  console.error('[ERROR] unhandledRejection:', redactSecrets(msg));
+});
+
+app.use(securityHeadersMiddleware);
+app.use('/api', createLocalOriginGuard());
 app.use(express.json({ limit: '10mb' }));
 app.use('/static', express.static(BROWSER_UI_DIR));
 app.use('/assets', express.static(PUBLIC_ASSETS_DIR));
@@ -89,7 +104,7 @@ app.get('/api/drives', (_req: Request, res: Response) => {
 });
 
 app.post('/api/drives/refresh', (_req: Request, res: Response) => {
-  store.recomputeDriveStats();
+  store.refreshDriveMetrics();
   res.json({ drives: store.drives });
 });
 
@@ -135,12 +150,14 @@ app.patch('/api/drives/:driveId/select', (req: Request, res: Response) => {
     return;
   }
   drive.is_selected = Boolean(req.body?.selected);
+  store.save();
   res.json({ drive });
 });
 
 app.post('/api/drives/select-all', (req: Request, res: Response) => {
   const selected = Boolean(req.body?.selected);
   for (const d of store.drives) d.is_selected = selected;
+  store.save();
   res.json({ drives: store.drives });
 });
 
@@ -153,6 +170,7 @@ app.patch('/api/drives/:driveId', (req: Request, res: Response) => {
   if (req.body?.display_name != null) drive.display_name = String(req.body.display_name);
   if (req.body?.media_hint != null) drive.media_hint = String(req.body.media_hint);
   if (req.body?.notes != null) drive.notes = String(req.body.notes);
+  store.save();
   res.json({ drive });
 });
 
@@ -167,8 +185,13 @@ app.delete('/api/drives/:driveId', (req: Request, res: Response) => {
 });
 
 app.post('/api/drives/restore-defaults', (_req: Request, res: Response) => {
-  const added = store.restoreDefaultDrives();
-  res.json({ ok: true, added_count: added.length, drives: store.drives });
+  store.refreshDriveMetrics();
+  res.json({
+    ok: true,
+    added_count: 0,
+    drives: store.drives,
+    message: 'درایوهای نمونه حذف شده‌اند؛ لطفاً درایو یا پوشه واقعی خود را از This PC اضافه کنید.',
+  });
 });
 
 app.get('/api/drives/:driveId/report', (req: Request, res: Response) => {
@@ -362,6 +385,7 @@ app.patch('/api/media/:mediaId', (req: Request, res: Response) => {
     if (primary && item.title_fa) store.addAliasPair(primary, item.title_fa, id, 'learned', false);
   }
   store.logActivity(`اطلاعات اثر اصلاح و یادگیری شد: ${item.title_en} / ${item.title_fa}`, 'action', 'media');
+  store.save();
   res.json({ item });
 });
 
@@ -378,7 +402,7 @@ app.get('/api/media/:mediaId/episodes', (req: Request, res: Response) => {
 
 app.get('/api/media/:mediaId/poster-image', async (req: Request, res: Response) => {
   const id = Number(req.params.mediaId);
-  const blob = store.posterBlobs.get(id);
+  const blob = store.getPosterBlob(id);
   if (blob) {
     res.type(blob.mime).send(blob.data);
     return;
@@ -468,6 +492,7 @@ app.post('/api/posters/attach', (req: Request, res: Response) => {
   store.posterUrls.set(id, posterUrl);
   item.poster_path = posterUrl;
   store.logActivity(`پوستر برای «${item.title_en || item.title_fa}» متصل شد.`, 'action', 'posters');
+  store.save();
   res.json({ ok: true, poster_path: posterUrl });
 });
 
@@ -503,13 +528,12 @@ app.post('/api/posters/upload/:mediaId', express.raw({ type: '*/*', limit: '8mb'
     }
   }
 
-  store.posterBlobs.set(id, { data: imageBuf, mime });
-  item.poster_path = `memory://poster-${id}`;
-  store.logActivity(`پوستر دستی برای «${item.title_en || item.title_fa}» بارگذاری شد.`, 'action', 'posters');
+  store.setPosterBlob(id, imageBuf, mime);
+  store.logActivity(`پوستر دستی برای «${item.title_en || item.title_fa}» روی دیسک ذخیره شد.`, 'action', 'posters');
   res.json({ ok: true, poster_path: item.poster_path });
 });
 
-// --- Organizer (Preview first!) ---
+// --- Organizer (Preview -> Explicit Confirmation -> Safe Move -> Undo) ---
 app.post('/api/organizer/preview', (req: Request, res: Response) => {
   try {
     const inc = String(req.body?.incoming_folder || '');
@@ -528,10 +552,26 @@ app.post('/api/organizer/apply', (req: Request, res: Response) => {
   try {
     const items = (Array.isArray(req.body?.items) ? req.body.items : []) as OrganizerPlanItem[];
     const userConfirmed = Boolean(req.body?.user_confirmed);
-    res.json(store.applyOrganizerPlan(items, userConfirmed));
+    const previewId = typeof req.body?.preview_id === 'string' ? req.body.preview_id : undefined;
+    res.json(store.applyOrganizerPlan(items, userConfirmed, previewId));
   } catch (err) {
     const msg = (err as Error).message;
     res.status(msg.includes('فقط‌خواندنی') || msg.includes('تأیید') ? 403 : 400).json({ detail: msg });
+  }
+});
+
+app.get('/api/organizer/history', (_req: Request, res: Response) => {
+  res.json({ batches: store.getOrganizerHistory() });
+});
+
+app.post('/api/organizer/undo', (req: Request, res: Response) => {
+  try {
+    const batchId = typeof req.body?.batch_id === 'string' && req.body.batch_id.trim()
+      ? req.body.batch_id.trim()
+      : undefined;
+    res.json(store.undoOrganizerBatch(batchId));
+  } catch (err) {
+    res.status(400).json({ detail: (err as Error).message });
   }
 });
 
@@ -558,12 +598,41 @@ app.post('/api/system/pick-folder', async (req: Request, res: Response) => {
   res.json(result);
 });
 
-// --- File Explorer (web environment notice) ---
+// --- File Explorer (real on Windows/desktop, honest unsupported_headless otherwise) ---
 app.post('/api/open-explorer', (req: Request, res: Response) => {
-  const p = String(req.body?.path || '');
+  const rawPath = String(req.body?.path || '').trim();
+  if (!rawPath) {
+    res.status(400).json({ status: 'invalid_path', detail: 'مسیر پوشه خالی است.' });
+    return;
+  }
+  const resolved = path.resolve(rawPath);
+  if (!fs.existsSync(resolved)) {
+    res.status(404).json({ status: 'not_found', detail: 'مسیر مورد نظر روی دیسک وجود ندارد.', path: rawPath });
+    return;
+  }
+  if (process.platform === 'win32') {
+    execFile('explorer.exe', [resolved], (err) => {
+      if (err) {
+        appendAppLog(store.dataDir, 'WARN', 'explorer', err.message);
+      }
+    });
+    res.json({ status: 'opened', path: resolved });
+    return;
+  }
+  if (process.platform === 'darwin') {
+    execFile('open', [resolved], () => {});
+    res.json({ status: 'opened', path: resolved });
+    return;
+  }
+  if (process.env.DISPLAY || process.env.WAYLAND_DISPLAY) {
+    execFile('xdg-open', [resolved], () => {});
+    res.json({ status: 'opened', path: resolved });
+    return;
+  }
   res.json({
     status: 'unsupported_headless',
-    path: p,
+    path: resolved,
+    detail: 'باز کردن پوشه در این محیط بدون رابط گرافیکی (headless) پشتیبانی نمی‌شود.',
   });
 });
 
@@ -583,17 +652,32 @@ app.get('/api/errors', (req: Request, res: Response) => {
 });
 
 // --- Settings ---
+const MASKED_SECRET_SENTINEL = '••••••••';
+
 app.get('/api/settings', (_req: Request, res: Response) => {
-  res.json({ settings: store.settings });
+  const safeSettings = { ...store.settings };
+  const tmdbConfigured = Boolean(safeSettings.tmdb_api_key);
+  if (tmdbConfigured) safeSettings.tmdb_api_key = MASKED_SECRET_SENTINEL;
+  res.json({
+    settings: safeSettings,
+    tmdb_api_key_configured: tmdbConfigured,
+    data_dir: store.dataDir,
+  });
 });
 
 app.patch('/api/settings', (req: Request, res: Response) => {
   const values = req.body?.values || {};
   for (const [k, v] of Object.entries(values)) {
-    store.settings[k] = String(v);
+    const strVal = String(v);
+    // Do not overwrite saved TMDB key with the masked placeholder returned by GET /api/settings
+    if (k === 'tmdb_api_key' && strVal === MASKED_SECRET_SENTINEL) continue;
+    store.settings[k] = strVal;
   }
   store.logActivity('تنظیمات برنامه به‌روزرسانی شد.', 'info', 'settings');
-  res.json({ settings: store.settings });
+  store.save();
+  const safeSettings = { ...store.settings };
+  if (safeSettings.tmdb_api_key) safeSettings.tmdb_api_key = MASKED_SECRET_SENTINEL;
+  res.json({ settings: safeSettings });
 });
 
 // --- Telegram Module (Phase 6) ---
@@ -653,8 +737,9 @@ app.get('/api/tools/sort-preview', (_req: Request, res: Response) => {
   res.json({ items: buildSortByYearPlan(store) });
 });
 
-app.get('/api/tools/clean-preview', (_req: Request, res: Response) => {
-  res.json(buildCleanDownloadsPlan());
+app.get('/api/tools/clean-preview', (req: Request, res: Response) => {
+  const folder = typeof req.query.folder === 'string' ? req.query.folder : undefined;
+  res.json(buildCleanDownloadsPlan(store, folder));
 });
 
 app.get('/api/tools/fixnames-preview', (_req: Request, res: Response) => {
@@ -694,9 +779,10 @@ app.get('/api/tools/autopilot', (_req: Request, res: Response) => {
     sort: buildSortByYearPlan(store).length,
     fixnames: buildFixNamesPlan(store),
     dupes: buildDuplicateFoldersPlan(store),
-    clean: buildCleanDownloadsPlan(),
+    clean: buildCleanDownloadsPlan(store),
     missing_episodes_items: store.mediaItems.filter((m) => m.completeness_status === 'incomplete').length,
-    telegram_ready: Boolean(store.telegramConfig.api_id && store.telegramConfig.api_hash),
+    telegram_ready: false,
+    telegram_reason: 'اتصال زنده MTProto/Telethon در این نسخه Node.js فعال نیست.',
     channels_count: store.telegramConfig.channels.length,
   });
 });
@@ -706,24 +792,59 @@ app.patch('/api/tools/autopilot', (req: Request, res: Response) => {
   if (typeof req.body?.dupes === 'boolean') store.autopilotConfig.dupes = req.body.dupes;
   if (typeof req.body?.fetch === 'boolean') store.autopilotConfig.fetch = req.body.fetch;
   store.logActivity('تنظیمات اتوپایلوت ذخیره شد.', 'action', 'autopilot');
+  store.save();
   res.json({ config: store.autopilotConfig });
 });
 
 app.post('/api/tools/autopilot/run', (req: Request, res: Response) => {
   const previewOnly = req.body?.preview !== false;
+  const cleanPlan = buildCleanDownloadsPlan(store);
+  const fixPlan = buildFixNamesPlan(store);
+  const dupesPlan = buildDuplicateFoldersPlan(store);
+  const missingPosters = store.mediaItems.filter((m) => !m.poster_path).length;
+  const incompleteCount = store.mediaItems.filter((m) => m.completeness_status === 'incomplete').length;
+
+  // Honest statuses: never claim "انجام شد" for steps that only inspect or are unavailable!
   const steps = [
-    { name: 'AUTO (انتقال فایل‌های جدید)', status: previewOnly ? 'پیش‌نمایش' : 'انجام شد', detail: 'فایل‌های منطبق آماده جابه‌جایی' },
-    { name: 'FIXNAMES (اصلاح نام پوشه‌ها)', status: previewOnly ? 'پیش‌نمایش' : 'انجام شد', detail: `${buildFixNamesPlan(store).count} مورد شناسایی شد` },
+    {
+      name: 'CLEAN / AUTO (بررسی فایل‌های جدید)',
+      status: cleanPlan.available ? 'بررسی شد (بدون انتقال)' : 'نیاز به تنظیم مسیر دانلودها',
+      detail: cleanPlan.available
+        ? `${cleanPlan.summary.total} فایل واقعی بررسی شد (${cleanPlan.summary.broken} ناتمام، ${cleanPlan.summary.duplicate} تکراری). برای انتقال از بخش «مرتب‌سازی» تأیید کنید.`
+        : cleanPlan.message,
+    },
+    {
+      name: 'FIXNAMES (پیشنهاد اصلاح نام پوشه‌ها)',
+      status: 'فقط پیش‌نمایش (بدون تغییر نام روی دیسک)',
+      detail: `${fixPlan.count} مورد واقعی نیازمند تمیزسازی شناسایی شد`,
+    },
     ...(store.autopilotConfig.dupes
-      ? [{ name: 'DUPES (پوشه‌های تکراری)', status: previewOnly ? 'پیش‌نمایش' : 'بررسی شد', detail: `${buildDuplicateFoldersPlan(store).total_groups} گروه تکراری` }]
+      ? [{
+          name: 'DUPES (پوشه‌های تکراری)',
+          status: 'بررسی شد',
+          detail: `${dupesPlan.total_groups} گروه تکراری در آرشیو واقعی`,
+        }]
       : []),
-    { name: 'COVERS + ICONS (پوستر و آیکون)', status: previewOnly ? 'پیش‌نمایش' : 'انجام شد', detail: `${store.mediaItems.filter((m) => !m.poster_path).length} اثر بدون پوستر` },
-    { name: 'EPISODES (گزارش قسمت‌های ناقص)', status: 'انجام شد', detail: `${store.mediaItems.filter((m) => m.completeness_status === 'incomplete').length} اثر دارای افتادگی` },
+    {
+      name: 'COVERS (پوسترهای غایب)',
+      status: 'نیاز به تأیید دستی',
+      detail: `${missingPosters} اثر بدون پوستر (دانلود خودکار بدون تأیید شما انجام نمی‌شود)`,
+    },
+    {
+      name: 'EPISODES (گزارش قسمت‌های ناقص)',
+      status: 'بررسی شد',
+      detail: `${incompleteCount} اثر دارای افتادگی در فایل‌های واقعی`,
+    },
     ...(store.autopilotConfig.fetch
-      ? [{ name: 'FETCH (جست‌وجوی تلگرام)', status: store.telegramConfig.api_id && store.telegramConfig.api_hash ? 'آماده اجرا' : 'نیاز به تنظیم api_id / api_hash', detail: `${store.telegramConfig.channels.length} کانال در فهرست` }]
+      ? [{
+          name: 'FETCH (جست‌وجوی زنده تلگرام)',
+          status: 'غیرفعال',
+          detail: 'ماژول MTProto/Telethon در این نسخه Node.js وجود ندارد.',
+        }]
       : []),
   ];
-  store.logActivity(`اتوپایلوت (${previewOnly ? 'پیش‌نمایش' : 'اجرا'}) تکمیل شد.`, 'action', 'autopilot');
+  store.logActivity(`گزارش بررسی اتوپایلوت (${previewOnly ? 'پیش‌نمایش' : 'اجرای ایمن'}) ساخته شد.`, 'action', 'autopilot');
+  store.save();
   res.json({ preview: previewOnly, steps });
 });
 
@@ -775,7 +896,8 @@ app.get('*', (_req: Request, res: Response) => {
 });
 
 const PORT = Number(process.env.PORT || 3000);
-app.listen(PORT, '0.0.0.0', () => {
-  // Keep compactKey referenced to ensure clean tree usage if needed
-  console.log(`[${APP_NAME}] running on http://0.0.0.0:${PORT} (${compactKey(APP_NAME)})`);
+const HOST = process.env.HOST || '127.0.0.1';
+app.listen(PORT, HOST, () => {
+  appendAppLog(store.dataDir, 'INFO', 'server', `Started ${APP_NAME} v${APP_VERSION} on http://${HOST}:${PORT} (${compactKey(APP_NAME)})`);
+  console.log(`[${APP_NAME}] running on http://${HOST}:${PORT}`);
 });

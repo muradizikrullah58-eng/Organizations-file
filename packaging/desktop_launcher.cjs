@@ -1,6 +1,7 @@
 /* Smart Media Archive Manager — Desktop & Portable Launcher */
 const http = require('http');
 const net = require('net');
+const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
@@ -18,6 +19,53 @@ const candidateRoots = [
 const APP_ROOT =
   candidateRoots.find((dir) => fs.existsSync(path.join(dir, 'browser_ui', 'index.html'))) || process.cwd();
 process.env.SMAM_ROOT = APP_ROOT;
+if (!process.env.HOST) process.env.HOST = '127.0.0.1';
+
+function resolveLogDir() {
+  if (process.env.SMAM_DATA_DIR && process.env.SMAM_DATA_DIR.trim()) {
+    return path.join(path.resolve(process.env.SMAM_DATA_DIR.trim()), 'logs');
+  }
+  if (process.platform === 'win32') {
+    const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    return path.join(base, 'SmartMediaArchiveManager', 'logs');
+  }
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Application Support', 'SmartMediaArchiveManager', 'logs');
+  }
+  const xdg = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
+  return path.join(xdg, 'SmartMediaArchiveManager', 'logs');
+}
+
+function redact(msg) {
+  return String(msg || '')
+    .replace(/\b(api_hash|tmdb_api_key|password|passwd|secret|token)\s*([:=])\s*([^\s"',;]+)/gi, '$1$2[REDACTED]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/[^:\s/@]+:)([^@\s/]+)(@)/gi, '$1[REDACTED]$3');
+}
+
+const LOG_DIR = resolveLogDir();
+const LOG_FILE = path.join(LOG_DIR, 'launcher.log');
+
+function logLine(level, message) {
+  const safe = redact(message).replace(/[\r\n]+/g, ' | ');
+  const line = `[${new Date().toISOString()}] [${level}] ${safe}\n`;
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    fs.appendFileSync(LOG_FILE, line, 'utf8');
+  } catch {
+    // ignore logging failure
+  }
+  if (level === 'ERROR') console.error(safe);
+  else console.log(safe);
+}
+
+process.on('uncaughtException', (err) => {
+  logLine('ERROR', `uncaughtException: ${err && err.stack ? err.stack : String(err)}`);
+  process.exit(1);
+});
+
+process.on('unhandledRejection', (reason) => {
+  logLine('ERROR', `unhandledRejection: ${reason && reason.stack ? reason.stack : String(reason)}`);
+});
 
 function findFreePort(preferred = 3000) {
   return new Promise((resolve) => {
@@ -37,13 +85,14 @@ function findFreePort(preferred = 3000) {
   });
 }
 
-function waitForHealth(port, attempts = 30) {
+function waitForHealth(port, attempts = 40) {
   return new Promise((resolve) => {
     let tries = 0;
     const check = () => {
       tries++;
       http
         .get(`http://127.0.0.1:${port}/api/health`, (res) => {
+          res.resume();
           if (res.statusCode === 200) resolve(true);
           else if (tries < attempts) setTimeout(check, 250);
           else resolve(false);
@@ -68,7 +117,7 @@ function openDesktopWindow(url) {
     } catch {
       // Headless environment
     }
-    console.log(`Smart Media Archive Manager ready at ${url}`);
+    logLine('INFO', `Smart Media Archive Manager ready at ${url}`);
     return;
   }
 
@@ -97,8 +146,10 @@ function openDesktopWindow(url) {
 }
 
 async function main() {
+  logLine('INFO', `Launching Smart Media Archive Manager from ${APP_ROOT}`);
   const port = await findFreePort(Number(process.env.PORT || 3000));
   process.env.PORT = String(port);
+  process.env.HOST = process.env.HOST || '127.0.0.1';
 
   const serverBundle = path.join(APP_ROOT, 'dist', 'server.cjs');
   const localServerBundle = path.join(APP_ROOT, 'server.cjs');
@@ -107,16 +158,22 @@ async function main() {
   } else if (fs.existsSync(localServerBundle)) {
     require(localServerBundle);
   } else {
-    console.error('Could not find server bundle (dist/server.cjs). Run npm run build:bundle first.');
+    logLine('ERROR', 'Could not find server bundle (dist/server.cjs or server.cjs). Run npm run build:bundle first.');
     process.exit(1);
   }
 
   const ok = await waitForHealth(port);
   const url = `http://127.0.0.1:${port}`;
   if (ok) {
-    console.log(`[Desktop] Smart Media Archive Manager listening on ${url}`);
+    logLine('INFO', `Server healthy on ${url}`);
     openDesktopWindow(url);
+  } else {
+    logLine('ERROR', `Health check timed out on ${url}. Check logs in ${LOG_DIR}`);
+    process.exit(1);
   }
 }
 
-main();
+main().catch((err) => {
+  logLine('ERROR', err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});

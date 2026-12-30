@@ -89,7 +89,7 @@ async function api(url, opts = {}) {
     data = await res.json();
   } catch {}
   if (!res.ok) {
-    throw new Error(data.detail || data.message || `خطای ارتباط (${res.status})`);
+    throw new Error(data.detail || data.error || data.message || `خطای ارتباط (${res.status})`);
   }
   return data;
 }
@@ -260,6 +260,7 @@ function switchView(view, toolTabOverride = null) {
   if (view === "search") populateSearchFilters();
   if (view === "media") loadMediaLibrary();
   if (view === "scanner") loadScannerView();
+  if (view === "organizer") loadOrganizerHistory();
   if (view === "tools") loadToolsTab(toolTabOverride || STATE.toolTab);
   if (view === "aliases") loadAliases();
   if (view === "posters") loadPostersView();
@@ -390,13 +391,14 @@ async function pollScanStatus() {
 function renderAutoScanChips() {
   const row = document.getElementById("autoScanChipsRow");
   if (!row) return;
+  if (!STATE.drives.length) {
+    row.innerHTML = `<span style="font-size:12px;color:var(--text-muted);">ابتدا یک درایو یا پوشه واقعی را از دکمه «+ افزودن درایو» اضافه کنید.</span>`;
+    return;
+  }
   const driveChips = STATE.drives.map(
     (d) => `<button type="button" class="chip autoscan-chip" data-q="${esc(d.label)}">درایو <bdi dir="ltr">${esc(d.label)}</bdi></button>`
   );
-  const titleChips = ["مرتد جاودانه", "شکارچی شیطان", "Solo Leveling"].map(
-    (t) => `<button type="button" class="chip autoscan-chip" data-q="${esc(t)}">${esc(t)}</button>`
-  );
-  row.innerHTML = [...driveChips, ...titleChips].join("");
+  row.innerHTML = driveChips.join("");
   row.querySelectorAll(".autoscan-chip").forEach((c) => {
     c.addEventListener("click", () => runOneClickAutoScan(c.dataset.q));
   });
@@ -784,7 +786,7 @@ async function loadDrives() {
     renderAutoScanChips();
     const wrap = document.getElementById("drivesTableWrap");
     if (!STATE.drives.length) {
-      wrap.innerHTML = `<div class="empty-state">هیچ درایوی در فهرست نیست. از فرم پایین درایو جدید اضافه کنید یا روی «بازگردانی پیش‌فرض» بزنید.</div>`;
+      wrap.innerHTML = `<div class="empty-state">هنوز هیچ درایو یا پوشه واقعی اضافه نشده است. روی «باز کردن This PC» بزنید یا مسیر را از فرم پایین اضافه کنید.</div>`;
       return;
     }
     wrap.innerHTML = `
@@ -1207,10 +1209,67 @@ async function runIncomingPreview() {
     document.getElementById("incomingTable").innerHTML = renderOrganizerRows(data.items, false);
     document.getElementById("organizerTableWrap").innerHTML = renderOrganizerRows(data.items, true);
     document.getElementById("orgApplyBtn").disabled = !data.items.some((x) => x.action === "move_to_existing" || x.action === "create_new_folder");
-    toast("پیش‌نمایش فایل‌های جدید آماده شد (هیچ فایلی جابه‌جا نشد).");
+    await loadOrganizerHistory();
+    toast("پیش‌نمایش فایل‌های واقعی آماده شد (هیچ فایلی جابه‌جا نشد).");
   } catch (e) {
     toast(e.message, "err");
   }
+}
+
+async function loadOrganizerHistory() {
+  const wrap = document.getElementById("organizerHistoryWrap");
+  const undoBtn = document.getElementById("orgUndoBtn");
+  if (!wrap) return;
+  try {
+    const data = await api("/api/organizer/history");
+    const batches = data.batches || [];
+    const latestActive = batches.find((b) => !b.undone_at);
+    if (undoBtn) undoBtn.disabled = !latestActive;
+    if (!batches.length) {
+      wrap.innerHTML = `<div class="empty-state">هنوز هیچ انتقالی انجام نشده است.</div>`;
+      return;
+    }
+    wrap.innerHTML = `
+      <div class="table-wrap"><table>
+        <thead><tr><th>زمان</th><th>تعداد فایل</th><th>مقصد</th><th>وضعیت</th><th>عملیات</th></tr></thead>
+        <tbody>
+          ${batches.map((b) => `
+            <tr>
+              <td style="white-space:nowrap;">${fmtDate(b.created_at)}</td>
+              <td>${(b.moves || []).length} فایل</td>
+              <td class="path-cell">${esc(b.target_root_folder)}</td>
+              <td><span class="badge ${b.undone_at ? "badge-warn" : "badge-ok"}">${b.undone_at ? "برگردانده‌شده" : "قابل برگرداندن"}</span></td>
+              <td>${b.undone_at ? "—" : `<button type="button" class="btn btn-sm org-undo-batch-btn" data-batch="${esc(b.batch_id)}">Undo</button>`}</td>
+            </tr>`).join("")}
+        </tbody>
+      </table></div>`;
+    wrap.querySelectorAll(".org-undo-batch-btn").forEach((btn) => {
+      btn.addEventListener("click", () => confirmUndoBatch(btn.dataset.batch));
+    });
+  } catch (e) {
+    wrap.innerHTML = `<div class="alert alert-danger">${esc(e.message)}</div>`;
+  }
+}
+
+function confirmUndoBatch(batchId) {
+  openConfirmModal(
+    "برگرداندن انتقال فایل‌ها (Undo)",
+    "آیا فایل‌های منتقل‌شده این عملیات به مسیر قبلی‌شان برگردانده شوند؟ (هیچ فایلی حذف یا بازنویسی نمی‌شود)",
+    async () => {
+      try {
+        const res = await api("/api/organizer/undo", {
+          method: "POST",
+          body: JSON.stringify({ batch_id: batchId || undefined }),
+        });
+        toast(`${res.restored_count} فایل به مسیر اصلی برگردانده شد (${res.skipped_count} رد شد، ${res.error_count} خطا).`);
+        await loadOrganizerHistory();
+        loadDashboard();
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    },
+    "بله، برگردان"
+  );
 }
 
 function renderOrganizerRows(items, selectable) {
@@ -1473,10 +1532,23 @@ async function runOneClickAutoScan(queryOverride = null) {
     const s = res.search || {};
     const eps = res.episode_summaries || [];
     const results = s.results || [];
+    const scanAlertClass = res.scan_error
+      ? "alert-danger"
+      : res.scan_started
+        ? "alert-ok"
+        : results.length
+          ? "alert-ok"
+          : "alert-warn";
+    const drvNote = drv
+      ? res.scan_error
+        ? `<strong>درایو <bdi dir="ltr">${esc(drv.label)}</bdi> (<bdi dir="ltr">${esc(drv.path)}</bdi>) اسکن نشد:</strong> ${esc(res.scan_error)} — `
+        : res.scan_started
+          ? `<strong>اسکن واقعی درایو <bdi dir="ltr">${esc(drv.label)}</bdi> (<bdi dir="ltr">${esc(drv.path)}</bdi>) آغاز شد.</strong> — `
+          : `<strong>نتایج ایندکس‌شدهٔ درایو <bdi dir="ltr">${esc(drv.label)}</bdi> (<bdi dir="ltr">${esc(drv.path)}</bdi>):</strong> — `
+      : "";
     box.innerHTML = `
-      <div class="alert ${results.length ? "alert-ok" : "alert-warn"}" style="margin-bottom:10px;">
-        ${drv ? `<strong>درایو <bdi dir="ltr">${esc(drv.label)}</bdi> (<bdi dir="ltr">${esc(drv.path)}</bdi>) به‌صورت خودکار اسکن شد.</strong> — ` : ""}
-        ${esc(s.message || "بررسی انجام شد.")}
+      <div class="alert ${scanAlertClass}" style="margin-bottom:10px;">
+        ${drvNote}${esc(s.message || "بررسی انجام شد.")}
       </div>
       ${results.length ? `
         <div class="step-timeline">
@@ -1508,7 +1580,7 @@ async function runOneClickAutoScan(queryOverride = null) {
       b.addEventListener("click", () => showMediaDetailModal(Number(b.dataset.id)));
     });
     loadDashboard();
-    toast("اسکن و بررسی خودکار انجام شد.");
+    toast(res.scan_error ? res.scan_error : res.scan_started ? "اسکن واقعی آغاز شد." : "بررسی انجام شد.", res.scan_error ? "err" : "ok");
   } catch (e) {
     box.innerHTML = `<div class="alert alert-danger">${esc(e.message)}</div>`;
     toast(e.message, "err");
@@ -1544,12 +1616,12 @@ async function loadToolsTab(tabName) {
             <label style="display:flex;align-items:center;gap:6px;cursor:pointer;padding-bottom:8px;">
               <input type="checkbox" id="apDupes" ${cfg.dupes ? "checked" : ""}> بررسی پوشه‌های تکراری
             </label>
-            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;padding-bottom:8px;">
-              <input type="checkbox" id="apFetch" ${cfg.fetch ? "checked" : ""}> بررسی دانلود تلگرام (FETCH)
+            <label style="display:flex;align-items:center;gap:6px;padding-bottom:8px;opacity:0.65;" title="${esc(data.telegram_reason || "ماژول MTProto در این نسخه فعال نیست")}">
+              <input type="checkbox" id="apFetch" disabled> دانلود تلگرام (غیرفعال — MTProto نصب نیست)
             </label>
             <button type="button" class="btn" id="apSaveBtn">ذخیره تنظیمات</button>
-            <button type="button" class="btn btn-primary" id="apPreviewBtn">پیش‌نمایش اتوپایلوت</button>
-            <button type="button" class="btn btn-success" id="apRunBtn">اجرای اتوپایلوت</button>
+            <button type="button" class="btn btn-primary" id="apPreviewBtn">پیش‌نمایش بررسی</button>
+            <button type="button" class="btn btn-success" id="apRunBtn">اجرای بررسی ایمن</button>
           </div>
         </div>
         <div id="apStepsOut"></div>
@@ -1560,7 +1632,7 @@ async function loadToolsTab(tabName) {
           body: JSON.stringify({
             new_in: document.getElementById("apNewIn").value.trim(),
             dupes: document.getElementById("apDupes").checked,
-            fetch: document.getElementById("apFetch").checked,
+            fetch: false,
           }),
         });
         toast("تنظیمات اتوپایلوت ذخیره شد.");
@@ -1578,10 +1650,10 @@ async function loadToolsTab(tabName) {
                   <div class="step-card-title">${esc(st.name)}</div>
                   <div class="step-card-detail">${esc(st.detail)}</div>
                 </div>
-                <span class="badge ${st.status.includes("نیاز") ? "badge-warn" : "badge-ok"}">${esc(st.status)}</span>
+                <span class="badge ${st.status.includes("نیاز") || st.status.includes("غیرفعال") || st.status.includes("پیش‌نمایش") ? "badge-warn" : "badge-ok"}">${esc(st.status)}</span>
               </div>`).join("")}
           </div>`;
-        toast(preview ? "پیش‌نمایش اتوپایلوت آماده شد." : "اتوپایلوت اجرا شد.");
+        toast(preview ? "پیش‌نمایش بررسی اتوپایلوت آماده شد." : "گزارش بررسی ایمن اتوپایلوت ثبت شد.");
       };
       document.getElementById("apPreviewBtn").addEventListener("click", () => runAp(true));
       document.getElementById("apRunBtn").addEventListener("click", () => runAp(false));
@@ -1612,19 +1684,20 @@ async function loadToolsTab(tabName) {
       const s = data.summary || {};
       const stMap = { good: ["سالم", "badge-ok"], broken: ["خراب / ناتمام", "badge-danger"], duplicate: ["تکراری", "badge-warn"] };
       wrap.innerHTML = `
+        ${!data.available ? `<div class="alert alert-warn" style="margin-bottom:12px;">${esc(data.message || "پوشه دانلودها تنظیم نشده است.")}</div>` : data.folder ? `<div class="alert alert-info" style="margin-bottom:12px;">پوشه بررسی‌شده: <bdi dir="ltr">${esc(data.folder)}</bdi> (فقط‌خواندنی — هیچ فایلی حذف نمی‌شود)</div>` : ""}
         <div class="kpi-grid">
           <div class="kpi-card"><div class="kpi-label">کل فایل‌های بررسی‌شده</div><div class="kpi-value">${s.total ?? 0}</div></div>
           <div class="kpi-card"><div class="kpi-label">سالم</div><div class="kpi-value" style="color:var(--success);">${s.good ?? 0}</div></div>
           <div class="kpi-card"><div class="kpi-label">خراب / ناتمام</div><div class="kpi-value" style="color:var(--danger);">${s.broken ?? 0}</div></div>
           <div class="kpi-card"><div class="kpi-label">تکراری</div><div class="kpi-value" style="color:var(--accent);">${s.duplicate ?? 0}</div></div>
         </div>
-        <div class="table-wrap"><table>
+        ${(data.files || []).length ? `<div class="table-wrap"><table>
           <thead><tr><th>نام فایل</th><th>حجم</th><th>وضعیت</th><th>توضیح</th></tr></thead>
           <tbody>${(data.files || []).map((f) => {
             const [lbl, cls] = stMap[f.status] || [f.status, ""];
             return `<tr><td class="ltr">${esc(f.name)}</td><td>${fmtBytes(f.size_bytes)}</td><td><span class="badge ${cls}">${lbl}</span></td><td>${esc(f.reason)}</td></tr>`;
           }).join("")}</tbody>
-        </table></div>`;
+        </table></div>` : `<div class="empty-state">${esc(data.message || "فایلی در پوشه دانلودها یافت نشد.")}</div>`}`;
       return;
     }
 
@@ -1780,12 +1853,8 @@ async function loadToolsTab(tabName) {
 /* --- Settings & Telegram --- */
 function renderTelegramPanel(tData) {
   STATE.tgChannels = tData.channels || [];
-  document.getElementById("telegramModuleBadge").textContent =
-    tData.api_id_configured && tData.api_hash_configured
-      ? "api_id و api_hash ثبت شده‌اند"
-      : "در انتظار ثبت api_id / api_hash";
-  document.getElementById("telegramModuleBadge").className =
-    tData.api_id_configured && tData.api_hash_configured ? "badge badge-ok" : "badge badge-warn";
+  document.getElementById("telegramModuleBadge").textContent = "غیرفعال (MTProto نصب نیست)";
+  document.getElementById("telegramModuleBadge").className = "badge badge-warn";
 
   const idBadge = document.getElementById("tgApiIdBadge");
   const hashBadge = document.getElementById("tgApiHashBadge");
@@ -1983,18 +2052,23 @@ function init() {
   async function runParseTest() {
     const name = document.getElementById("parseTestInput").value.trim();
     if (!name) return;
-    const p = await api("/api/parse-test", { method: "POST", body: JSON.stringify({ name, is_file: true }) });
-    document.getElementById("parseTestOutput").innerHTML = `
-      <div class="chip-row">
-        <span class="badge badge-info">نام انگلیسی: ${esc(p.title_en || "—")}</span>
-        <span class="badge badge-ok">نام فارسی: ${esc(p.title_fa || "—")}</span>
-        <span class="badge">سال: ${p.year || "—"}</span>
-        <span class="badge">فصل: ${p.season ?? "—"}</span>
-        <span class="badge">قسمت: ${p.episode ?? "—"}</span>
-        <span class="badge">قسمت اصلی: ${p.abs_episode ?? "—"}</span>
-        <span class="badge">بخش: ${p.part ?? "—"}</span>
-        <span class="badge badge-warn">کیفیت: ${esc(p.quality || "—")}</span>
-      </div>`;
+    const out = document.getElementById("parseTestOutput");
+    try {
+      const p = await api("/api/parse-test", { method: "POST", body: JSON.stringify({ name, is_file: true }) });
+      out.innerHTML = `
+        <div class="chip-row">
+          <span class="badge badge-info">نام انگلیسی: ${esc(p.title_en || "—")}</span>
+          <span class="badge badge-ok">نام فارسی: ${esc(p.title_fa || "—")}</span>
+          <span class="badge">سال: ${p.year || "—"}</span>
+          <span class="badge">فصل: ${p.season ?? "—"}</span>
+          <span class="badge">قسمت: ${p.episode ?? "—"}</span>
+          <span class="badge">قسمت اصلی: ${p.abs_episode ?? "—"}</span>
+          <span class="badge">بخش: ${p.part ?? "—"}</span>
+          <span class="badge badge-warn">کیفیت: ${esc(p.quality || "—")}</span>
+        </div>`;
+    } catch (err) {
+      out.innerHTML = `<div class="alert alert-danger">${esc(err?.message || "خطا در تحلیل نام فایل")}</div>`;
+    }
   }
   document.getElementById("parseTestBtn").addEventListener("click", runParseTest);
   document.querySelectorAll(".parse-sample").forEach((c) => {
@@ -2017,7 +2091,7 @@ function init() {
     if (!fileList.length) return;
     const firstRel = String(fileList[0].webkitRelativePath || fileList[0].name || "");
     const folderName = firstRel.includes("/") ? firstRel.split("/")[0] : "PickedFolder";
-    const files = fileList.slice(0, 1500).map((f) => ({
+    const files = fileList.map((f) => ({
       name: f.name,
       size_bytes: f.size,
       relative_path: f.webkitRelativePath || f.name,
@@ -2033,15 +2107,6 @@ function init() {
   document.getElementById("drivesPickThisPcBtn")?.addEventListener("click", () => pickFromThisPc("drive"));
   document.getElementById("drivesFormPickBtn")?.addEventListener("click", () => pickFromThisPc("drive"));
   document.getElementById("refreshDrivesBtn").addEventListener("click", async () => { await api("/api/drives/refresh", { method: "POST" }); loadDrives(); toast("فهرست درایوها به‌روزرسانی شد."); });
-  document.getElementById("restoreDrivesBtn")?.addEventListener("click", async () => {
-    try {
-      const res = await api("/api/drives/restore-defaults", { method: "POST" });
-      toast(res.added_count ? `${res.added_count} درایو پیش‌فرض بازگردانده شد.` : "همه درایوهای پیش‌فرض از قبل موجود هستند.");
-      loadDrives();
-    } catch (e) {
-      toast(e.message, "err");
-    }
-  });
   document.getElementById("selectAllDrivesBtn").addEventListener("click", async () => { await api("/api/drives/select-all", { method: "POST", body: JSON.stringify({ selected: true }) }); loadDrives(); });
   document.getElementById("deselectAllDrivesBtn").addEventListener("click", async () => { await api("/api/drives/select-all", { method: "POST", body: JSON.stringify({ selected: false }) }); loadDrives(); });
   document.getElementById("scanSelectedDrivesBtn").addEventListener("click", () => startScan([]));
@@ -2125,6 +2190,8 @@ function init() {
     if (!document.getElementById("incomingFolderInput").value.trim()) switchView("incoming");
     else runIncomingPreview();
   });
+  document.getElementById("orgUndoBtn")?.addEventListener("click", () => confirmUndoBatch(null));
+  document.getElementById("orgRefreshHistoryBtn")?.addEventListener("click", loadOrganizerHistory);
   document.getElementById("orgApplyBtn").addEventListener("click", async () => {
     if (!STATE.lastOrganizerPreview) return;
     const chosen = [];
@@ -2137,14 +2204,19 @@ function init() {
     }
     openConfirmModal(
       "تأیید انتقال فایل‌ها",
-      `آیا مطمئن هستید که ${chosen.length} فایل انتخاب‌شده به مسیرهای پیشنهادی منتقل شوند؟ (هیچ فایلی بازنویسی نمی‌شود)`,
+      `آیا مطمئن هستید که ${chosen.length} فایل انتخاب‌شده به مسیرهای پیشنهادی منتقل شوند؟ (هیچ فایلی حذف یا بازنویسی نمی‌شود و امکان Undo وجود دارد)`,
       async () => {
         try {
           const res = await api("/api/organizer/apply", {
             method: "POST",
-            body: JSON.stringify({ items: chosen, user_confirmed: true }),
+            body: JSON.stringify({
+              items: chosen,
+              user_confirmed: true,
+              preview_id: STATE.lastOrganizerPreview.preview_id,
+            }),
           });
           toast(`${res.moved_count} فایل با موفقیت منتقل شد (${res.skipped_count} رد شد، ${res.error_count} خطا).`);
+          await loadOrganizerHistory();
           runIncomingPreview();
         } catch (e) {
           toast(e.message, "err");

@@ -6,7 +6,10 @@ import path from 'node:path';
 import { compressRanges, analyzeEpisodesForItem } from './episodes';
 import { normalizePersian, parseMediaName, scoreCandidate } from './metadata';
 import { ArchiveStore } from './store';
+import { checkLocalRequestOrigin } from './security';
 import {
+  buildCleanDownloadsPlan,
+  buildFixNamesPlan,
   cleanFolderNameFix,
   extractTelegramHandles,
   checkMissingMarvelDc,
@@ -23,6 +26,30 @@ import {
   inspectDirectoryOnDisk,
   isDriveRootPath,
 } from './picker';
+
+function withTempEnv(fn: (ctx: { tmpRoot: string; dataDir: string }) => void | Promise<void>) {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'smam-test-'));
+  const dataDir = path.join(tmpRoot, 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  const cleanup = () => fs.rmSync(tmpRoot, { recursive: true, force: true });
+  try {
+    const res = fn({ tmpRoot, dataDir });
+    if (res && typeof (res as Promise<void>).then === 'function') {
+      return (res as Promise<void>).finally(cleanup);
+    }
+    cleanup();
+    return undefined;
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
+function writeSizedFile(filePath: string, content: string): number {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content);
+  return Buffer.byteLength(content, 'utf8');
+}
 
 test('normalizePersian converts Persian digits and Arabic letters', () => {
   assert.equal(normalizePersian('فصل ۲ قسمت ۱۲ ي ك'), 'فصل 2 قسمت 12 ی ک');
@@ -57,34 +84,402 @@ test('compressRanges condenses consecutive episode numbers', () => {
   assert.deepEqual(compressRanges([]), []);
 });
 
-test('ArchiveStore smart search expands Persian alias to English title and multi-drive hits', () => {
-  const store = new ArchiveStore();
-  const res = store.search('مرتد جاودانه');
-  assert.ok(res.total_results >= 1);
-  const first = res.results[0] as { title_en: string; folder_count: number };
-  assert.equal(first.title_en, 'Xian Ni');
-  assert.equal(first.folder_count, 2);
-});
+test('Fresh ArchiveStore starts clean without fake drives or media while keeping built-in aliases', () =>
+  withTempEnv(({ dataDir }) => {
+    const store = new ArchiveStore({ dataDir });
+    assert.equal(store.drives.length, 0);
+    assert.equal(store.mediaItems.length, 0);
+    assert.equal(store.files.length, 0);
+    assert.equal(store.sessions.length, 0);
+    assert.ok(store.aliases.length >= 6);
+    assert.ok(store.aliases.some((a) => a.alias_text.includes('مرتد جاودانه')));
+  }));
 
-test('ArchiveStore episodes analyzer detects missing and duplicate episodes', () => {
-  const store = new ArchiveStore();
-  const item = store.mediaItems.find((m) => m.canonical_key === 'cangyuantu')!;
-  const files = store.files.filter((f) => f.media_item_id === item.id);
-  const analysis = analyzeEpisodesForItem(item, files);
-  assert.equal(analysis.total_missing_episodes, 1);
-  assert.equal(analysis.total_duplicate_episodes, 1);
-  assert.deepEqual(analysis.seasons[0].missing_episodes, [4]);
-});
+test('Real async recursive scan indexes nested folders, detects missing/duplicate episodes, and handles deleted files', () =>
+  withTempEnv(async ({ tmpRoot, dataDir }) => {
+    const mediaRoot = path.join(tmpRoot, 'archive');
+    // Show with Season 1 (E01, E02, E03, duplicate E03 720p, missing E04, E05) and Season 2 (E01..E03)
+    const sizeEp1 = writeSizedFile(
+      path.join(mediaRoot, 'Anime', 'Cang Yuan Tu', 'Season 1', 'Cang.Yuan.Tu.S01E01.1080p.mkv'),
+      'ep1-data-content',
+    );
+    writeSizedFile(
+      path.join(mediaRoot, 'Anime', 'Cang Yuan Tu', 'Season 1', 'Cang.Yuan.Tu.S01E02.1080p.mkv'),
+      'ep2-data',
+    );
+    writeSizedFile(
+      path.join(mediaRoot, 'Anime', 'Cang Yuan Tu', 'Season 1', 'Cang.Yuan.Tu.S01E03.1080p.mkv'),
+      'ep3-1080p',
+    );
+    writeSizedFile(
+      path.join(mediaRoot, 'Anime', 'Cang Yuan Tu', 'Season 1', 'Cang.Yuan.Tu.S01E03.720p.mkv'),
+      'ep3-720p',
+    );
+    writeSizedFile(
+      path.join(mediaRoot, 'Anime', 'Cang Yuan Tu', 'Season 1', 'Cang.Yuan.Tu.S01E05.1080p.mkv'),
+      'ep5-data',
+    );
+    for (let ep = 1; ep <= 3; ep += 1) {
+      writeSizedFile(
+        path.join(mediaRoot, 'Anime', 'Cang Yuan Tu', 'Season 2', `Cang.Yuan.Tu.S02E0${ep}.1080p.mkv`),
+        `s2-ep${ep}`,
+      );
+    }
+    // Second series on nested directory to verify >30 real files & Persian/English alias search
+    for (let ep = 1; ep <= 25; ep += 1) {
+      const epStr = String(ep).padStart(2, '0');
+      writeSizedFile(
+        path.join(mediaRoot, 'Donghua', 'Xian Ni', `Xian.Ni.S01E${epStr}.1080p.mkv`),
+        `xian-ni-${epStr}`,
+      );
+    }
+    // Non-media file must be ignored by scanner
+    writeSizedFile(path.join(mediaRoot, 'Anime', 'notes.txt'), 'ignore me');
 
-test('ArchiveStore organizer requires user confirmation and respects read-only mode', () => {
-  const store = new ArchiveStore();
-  const preview = store.previewIncomingFolder('D:\\Downloads\\NewMedia', 'D:\\Archive');
-  assert.ok(preview.items.length >= 4);
-  assert.throws(() => store.applyOrganizerPlan(preview.items, true));
-  store.settings.read_only_mode = 'false';
-  assert.throws(() => store.applyOrganizerPlan(preview.items, false));
-  const res = store.applyOrganizerPlan(preview.items, true);
-  assert.ok(res.moved_count >= 1);
+    const store = new ArchiveStore({ dataDir });
+    const drv = store.addCustomDrive({ path: mediaRoot, display_name: 'Temp Archive' });
+    assert.equal(drv.scan_status, 'never_scanned');
+
+    store.startScan([drv.id], 'full');
+    await store.waitForActiveScan();
+
+    assert.equal(store.files.length, 33);
+    const ep1Rec = store.files.find((f) => f.filename === 'Cang.Yuan.Tu.S01E01.1080p.mkv');
+    assert.ok(ep1Rec);
+    assert.equal(ep1Rec.size_bytes, sizeEp1);
+    assert.equal(ep1Rec.path, path.join(mediaRoot, 'Anime', 'Cang Yuan Tu', 'Season 1', 'Cang.Yuan.Tu.S01E01.1080p.mkv'));
+
+    // Smart search using Persian alias expands to English folder scanned from disk
+    const searchRes = store.search('مرتد جاودانه');
+    assert.ok(searchRes.total_results >= 1);
+    const first = searchRes.results[0] as { title_en: string; file_count: number };
+    assert.equal(first.title_en.toLowerCase(), 'xian ni');
+    assert.equal(first.file_count, 25);
+
+    // Missing & duplicate episode detection from real files
+    const cyt = store.mediaItems.find((m) => m.title_en.toLowerCase().includes('cang yuan tu'));
+    assert.ok(cyt);
+    const cytFiles = store.files.filter((f) => f.media_item_id === cyt.id);
+    const analysis = analyzeEpisodesForItem(cyt, cytFiles);
+    assert.equal(analysis.total_missing_episodes, 1);
+    assert.equal(analysis.total_duplicate_episodes, 1);
+    assert.deepEqual(analysis.seasons[0].missing_episodes, [4]);
+
+    // Delete one real file on disk and re-run full scan -> marked deleted cleanly
+    const targetDelete = path.join(mediaRoot, 'Donghua', 'Xian Ni', 'Xian.Ni.S01E25.1080p.mkv');
+    fs.unlinkSync(targetDelete);
+    store.startScan([drv.id], 'full');
+    await store.waitForActiveScan();
+    assert.equal(store.files.length, 32);
+    assert.equal(store.sessions[0].deleted_files, 1);
+
+    const report = store.getDriveReport(drv.id);
+    assert.ok(report.total_indexed_bytes > 0);
+    assert.ok(Array.isArray(report.extensions) && report.extensions.length > 0);
+    assert.equal(report.duplicate_files, 2);
+  }));
+
+test('Real scanner supports pause, resume, and cancel controls', () =>
+  withTempEnv(async ({ tmpRoot, dataDir }) => {
+    const mediaRoot = path.join(tmpRoot, 'big-archive');
+    for (let d = 1; d <= 15; d += 1) {
+      for (let e = 1; e <= 3; e += 1) {
+        writeSizedFile(
+          path.join(mediaRoot, `Show${d}`, `Show${d}.S01E0${e}.1080p.mkv`),
+          `data-${d}-${e}`,
+        );
+      }
+    }
+
+    const store = new ArchiveStore({ dataDir });
+    const drv = store.addCustomDrive({ path: mediaRoot, display_name: 'Pause Test' });
+
+    // Start and pause immediately
+    const [sessId] = store.startScan([drv.id], 'full');
+    store.requestPause();
+    await store.waitForActiveScan();
+
+    const sessAfterPause = store.sessions.find((s) => s.id === sessId)!;
+    assert.ok(['paused', 'completed'].includes(sessAfterPause.status));
+
+    if (sessAfterPause.status === 'paused') {
+      assert.ok(Array.isArray(sessAfterPause.pending_dirs));
+      store.resumeScan(sessId);
+      await store.waitForActiveScan();
+    }
+    assert.equal(store.files.length, 45);
+    assert.equal(store.sessions.find((s) => s.id === sessId)?.status, 'completed');
+
+    // Start and cancel
+    const [cancelSessId] = store.startScan([drv.id], 'incremental');
+    store.requestCancel();
+    await store.waitForActiveScan();
+    const cancelSess = store.sessions.find((s) => s.id === cancelSessId)!;
+    assert.ok(['cancelled', 'completed'].includes(cancelSess.status));
+  }));
+
+test('Real scanner records unreadable/missing directory errors without crashing', () =>
+  withTempEnv(async ({ tmpRoot, dataDir }) => {
+    const mediaRoot = path.join(tmpRoot, 'err-archive');
+    writeSizedFile(path.join(mediaRoot, 'GoodShow', 'GoodShow.S01E01.1080p.mkv'), 'ok');
+    const lockedDir = path.join(mediaRoot, 'LockedDir');
+    writeSizedFile(path.join(lockedDir, 'Secret.S01E01.1080p.mkv'), 'secret');
+
+    const store = new ArchiveStore({ dataDir });
+    const drv = store.addCustomDrive({ path: mediaRoot, display_name: 'Error Test' });
+
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+    if (!isRoot && process.platform !== 'win32') {
+      fs.chmodSync(lockedDir, 0o000);
+    }
+    try {
+      store.startScan([drv.id], 'full');
+      await store.waitForActiveScan();
+      // Scanner must finish cleanly and index the accessible show
+      assert.equal(drv.scan_status, 'completed');
+      assert.ok(store.files.some((f) => f.filename === 'GoodShow.S01E01.1080p.mkv'));
+      if (!isRoot && process.platform !== 'win32') {
+        assert.ok(store.errors.some((e) => e.path.includes('LockedDir')));
+      }
+    } finally {
+      if (!isRoot && process.platform !== 'win32') {
+        fs.chmodSync(lockedDir, 0o755);
+      }
+    }
+
+    // Missing drive path records error instead of throwing/crashing
+    const missingPath = path.join(tmpRoot, 'does-not-exist-drive');
+    const missingDrv = store.addCustomDrive({ path: missingPath, display_name: 'Missing' });
+    store.startScan([missingDrv.id], 'full');
+    await store.waitForActiveScan();
+    assert.ok(store.errors.some((e) => e.drive_id === missingDrv.id));
+  }));
+
+test('ArchiveStore persists drives, files, aliases, settings, and poster blobs across reload', () =>
+  withTempEnv(async ({ tmpRoot, dataDir }) => {
+    const mediaRoot = path.join(tmpRoot, 'persist-media');
+    writeSizedFile(path.join(mediaRoot, 'Solo Leveling', 'Solo.Leveling.S01E01.1080p.mkv'), 'solo-ep1');
+
+    const store1 = new ArchiveStore({ dataDir });
+    const drv = store1.addCustomDrive({ path: mediaRoot, display_name: 'Persistent Drive' });
+    store1.startScan([drv.id], 'full');
+    await store1.waitForActiveScan();
+
+    store1.importAliasesBulk('Solo Leveling = سولو لولینگ = تک‌رو');
+    store1.settings.read_only_mode = 'false';
+    const mediaId = store1.mediaItems[0].id;
+    const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]);
+    store1.setPosterBlob(mediaId, fakePng, 'image/png');
+    store1.save();
+
+    // Reload brand-new ArchiveStore from the same dataDir
+    const store2 = new ArchiveStore({ dataDir });
+    assert.equal(store2.drives.length, 1);
+    assert.equal(store2.drives[0].display_name, 'Persistent Drive');
+    assert.equal(store2.files.length, 1);
+    assert.equal(store2.settings.read_only_mode, 'false');
+    assert.ok(store2.aliases.some((a) => a.alias_text === 'سولو لولینگ'));
+    const loadedPoster = store2.getPosterBlob(mediaId);
+    assert.ok(loadedPoster);
+    assert.equal(loadedPoster.mime, 'image/png');
+    assert.deepEqual(loadedPoster.data, fakePng);
+  }));
+
+test('Secrets (api_hash and tmdb_api_key) never leak into persisted state, logs, or backups', () =>
+  withTempEnv(({ dataDir }) => {
+    const rawHash = '0123456789abcdef0123456789abcdef';
+    const rawTmdb = 'tmdb_super_secret_key_987654';
+    const store = new ArchiveStore({ dataDir });
+    store.settings.tmdb_api_key = rawTmdb;
+    const savedCfg = store.saveTelegramConfig({
+      api_id: '12345678',
+      api_hash: rawHash,
+      proxy: '127.0.0.1:1080',
+    });
+    assert.equal(savedCfg.api_hash_configured, true);
+    assert.ok(!savedCfg.api_hash_masked.includes('0123456789'));
+
+    store.logActivity(`test leak check ${rawHash} ${rawTmdb}`, 'info', 'test');
+    store.save();
+
+    const stateJson = fs.readFileSync(path.join(dataDir, 'archive-state.json'), 'utf8');
+    assert.ok(!stateJson.includes(rawHash), 'api_hash must never be saved to disk');
+    const parsedState = JSON.parse(stateJson) as { logs?: Array<{ message: string }> };
+    assert.ok(
+      !(JSON.stringify(parsedState.logs || []).includes(rawTmdb)),
+      'tmdb_api_key must be redacted in persisted logs',
+    );
+    assert.ok(
+      !(JSON.stringify(store.logs).includes(rawTmdb)),
+      'tmdb_api_key must be redacted in memory logs',
+    );
+
+    const logPath = path.join(dataDir, 'logs', 'app.log');
+    if (fs.existsSync(logPath)) {
+      const appLog = fs.readFileSync(logPath, 'utf8');
+      assert.ok(!appLog.includes(rawHash), 'api_hash must never appear in app.log');
+      assert.ok(!appLog.includes(rawTmdb), 'tmdb_api_key must never appear in app.log');
+    }
+
+    const backup = store.exportArchiveBackup();
+    const backupStr = JSON.stringify(backup);
+    assert.ok(!backupStr.includes(rawHash), 'api_hash must never appear in backup');
+    assert.ok(!backupStr.includes(rawTmdb), 'tmdb_api_key must never appear in backup');
+    assert.equal(backup.settings.tmdb_api_key, '[REDACTED]');
+
+    // Reload: api_hash stays memory-only so it is NOT persisted
+    const reloaded = new ArchiveStore({ dataDir });
+    assert.equal(reloaded.getTelegramStatus().api_hash_configured, false);
+  }));
+
+test('Real Organizer previews real files, enforces read-only & confirmation, blocks overwrite, moves safely, and supports Undo', () =>
+  withTempEnv(({ tmpRoot, dataDir }) => {
+    const incomingDir = path.join(tmpRoot, 'incoming');
+    const targetRoot = path.join(tmpRoot, 'archive');
+    const src1 = path.join(incomingDir, 'Dandadan.S01E01.1080p.mkv');
+    const src2 = path.join(incomingDir, 'Dandadan.S01E02.1080p.mkv');
+    writeSizedFile(src1, 'dandadan-ep1-payload');
+    writeSizedFile(src2, 'dandadan-ep2-payload');
+
+    const store = new ArchiveStore({ dataDir });
+    const preview = store.previewIncomingFolder(incomingDir, targetRoot);
+    assert.equal(preview.items.length, 2);
+    assert.ok(preview.preview_id);
+    assert.equal(preview.items[0].source_path, src1);
+
+    // 1. Blocked in read-only mode (default)
+    assert.throws(() => store.applyOrganizerPlan(preview.items, true, preview.preview_id));
+    assert.equal(fs.existsSync(src1), true);
+
+    // 2. Blocked without explicit user confirmation
+    store.settings.read_only_mode = 'false';
+    assert.throws(() => store.applyOrganizerPlan(preview.items, false, preview.preview_id));
+    assert.equal(fs.existsSync(src1), true);
+
+    // 3. Blocked with mismatched preview_id
+    assert.throws(() => store.applyOrganizerPlan(preview.items, true, 'wrong-preview-id'));
+
+    // 4. Destination conflict must NOT overwrite existing file
+    const conflictDest = preview.items[1].proposed_dest;
+    writeSizedFile(conflictDest, 'EXISTING-USER-FILE');
+    const applied = store.applyOrganizerPlan(preview.items, true, preview.preview_id);
+    assert.equal(applied.moved_count, 1);
+    assert.ok(applied.skipped_count >= 1);
+    assert.ok(applied.batch_id);
+
+    // First file really moved on disk
+    assert.equal(fs.existsSync(src1), false);
+    assert.equal(fs.readFileSync(preview.items[0].proposed_dest, 'utf8'), 'dandadan-ep1-payload');
+    // Second file untouched & existing destination preserved!
+    assert.equal(fs.existsSync(src2), true);
+    assert.equal(fs.readFileSync(conflictDest, 'utf8'), 'EXISTING-USER-FILE');
+
+    // 5. Undo moves file back safely
+    const history = store.getOrganizerHistory();
+    assert.equal(history.length, 1);
+    const undone = store.undoOrganizerBatch(applied.batch_id!);
+    assert.equal(undone.restored_count, 1);
+    assert.equal(fs.existsSync(src1), true);
+    assert.equal(fs.readFileSync(src1, 'utf8'), 'dandadan-ep1-payload');
+    assert.equal(fs.existsSync(preview.items[0].proposed_dest), false);
+
+    // Re-running undo on an already undone batch throws
+    assert.throws(() => store.undoOrganizerBatch(applied.batch_id!));
+  }));
+
+test('buildCleanDownloadsPlan and buildFixNamesPlan use real data only (no hardcoded samples)', () =>
+  withTempEnv(async ({ tmpRoot, dataDir }) => {
+    const store = new ArchiveStore({ dataDir });
+    // Unset incoming folder -> honest available: false, zero sample items
+    const unsetPlan = buildCleanDownloadsPlan(store);
+    assert.equal(unsetPlan.available, false);
+    assert.equal(unsetPlan.files.length, 0);
+
+    // Empty media index -> zero fake fixnames rows
+    const emptyFix = buildFixNamesPlan(store);
+    assert.equal(emptyFix.count, 0);
+    assert.equal(emptyFix.items.length, 0);
+
+    // Real downloads folder with broken, 0-byte, duplicate, and healthy files
+    const dlDir = path.join(tmpRoot, 'downloads');
+    const archDir = path.join(tmpRoot, 'arch');
+    writeSizedFile(path.join(archDir, 'ShowA', 'ShowA.S01E01.1080p.mkv'), 'existing-ep1');
+    writeSizedFile(path.join(dlDir, 'incomplete.mkv.part'), 'partial');
+    writeSizedFile(path.join(dlDir, 'zero.mkv'), '');
+    writeSizedFile(path.join(dlDir, 'ShowA.S01E01.1080p.mkv'), 'dup-ep1');
+    writeSizedFile(path.join(dlDir, 'Healthy.S01E02.1080p.mkv'), 'ok-ep2');
+
+    const drv = store.addCustomDrive({ path: archDir, display_name: 'Arch' });
+    store.startScan([drv.id], 'full');
+    await store.waitForActiveScan();
+
+    const plan = buildCleanDownloadsPlan(store, dlDir);
+    assert.equal(plan.available, true);
+    assert.equal(plan.files.filter((i) => i.status === 'broken').length, 2);
+    assert.equal(plan.files.filter((i) => i.status === 'duplicate').length, 1);
+    assert.equal(plan.files.filter((i) => i.status === 'good').length, 1);
+  }));
+
+test('checkLocalRequestOrigin allows loopback and rejects foreign/cross-site origins', () => {
+  assert.equal(
+    checkLocalRequestOrigin({ host: '127.0.0.1:3000', origin: 'http://localhost:3000' }).allowed,
+    true,
+  );
+  assert.equal(
+    checkLocalRequestOrigin({ host: 'localhost:3000', origin: 'http://127.0.0.1:3000' }).allowed,
+    true,
+  );
+  assert.equal(
+    checkLocalRequestOrigin({ host: '127.0.0.1:3000' }).allowed,
+    true,
+  );
+  assert.equal(
+    checkLocalRequestOrigin({ host: '127.0.0.1:3000', origin: 'https://evil.example' }).allowed,
+    false,
+  );
+  assert.equal(
+    checkLocalRequestOrigin({ host: '127.0.0.1:3000', origin: 'null' }).allowed,
+    false,
+  );
+  assert.equal(
+    checkLocalRequestOrigin({ host: '127.0.0.1:3000', secFetchSite: 'cross-site' }).allowed,
+    false,
+  );
+  // Reverse-proxied same-origin requests (X-Forwarded-Host, APP_URL, or HTTPS same-origin behind loopback)
+  assert.equal(
+    checkLocalRequestOrigin({
+      host: '127.0.0.1:3000',
+      forwardedHost: 'ais-dev-example.us-west1.run.app',
+      origin: 'https://ais-dev-example.us-west1.run.app',
+      secFetchSite: 'same-origin',
+    }).allowed,
+    true,
+  );
+  assert.equal(
+    checkLocalRequestOrigin({
+      host: '127.0.0.1:3000',
+      origin: 'https://ais-pre-example.us-west1.run.app',
+      secFetchSite: 'same-origin',
+    }).allowed,
+    true,
+  );
+  assert.equal(
+    checkLocalRequestOrigin({
+      host: '127.0.0.1:3000',
+      origin: 'https://my-app.example.com',
+      allowedOrigins: ['https://my-app.example.com'],
+    }).allowed,
+    true,
+  );
+  // Plain HTTP non-loopback origin must still be rejected even with same-origin header
+  assert.equal(
+    checkLocalRequestOrigin({
+      host: '127.0.0.1:3000',
+      origin: 'http://evil.example',
+      secFetchSite: 'same-origin',
+    }).allowed,
+    false,
+  );
 });
 
 test('cleanFolderNameFix cleans Telegram suffix and raw release names', () => {
@@ -101,80 +496,73 @@ test('extractTelegramHandles parses links, @mentions, dedupes, and skips bots', 
   assert.deepEqual(handles, ['AnimotionArt', 'AnimeLand_a']);
 });
 
-test('checkMissingMarvelDc filters company and type accurately', () => {
-  const store = new ArchiveStore();
-  const dcSeries = checkMissingMarvelDc(store, { only: 'DC', type: 'series' });
-  assert.ok(dcSeries.total > 0);
-  assert.ok(dcSeries.missing.every((m) => m.company === 'DC' && m.kind === 'S'));
-});
+test('checkMissingMarvelDc filters company and type accurately', () =>
+  withTempEnv(({ dataDir }) => {
+    const store = new ArchiveStore({ dataDir });
+    const dcSeries = checkMissingMarvelDc(store, { only: 'DC', type: 'series' });
+    assert.ok(dcSeries.total > 0);
+    assert.ok(dcSeries.missing.every((m) => m.company === 'DC' && m.kind === 'S'));
+  }));
 
-test('ArchiveStore Telegram config validates and masks api_hash and imports channels', () => {
-  const store = new ArchiveStore();
-  assert.throws(() => store.saveTelegramConfig({ api_id: 'abc' }));
-  assert.throws(() => store.saveTelegramConfig({ api_hash: 'short' }));
-  const saved = store.saveTelegramConfig({
-    api_id: '12345678',
-    api_hash: '0123456789abcdef0123456789abcdef',
-    proxy: '127.0.0.1:1080',
-  });
-  assert.equal(saved.api_id_configured, true);
-  assert.equal(saved.api_hash_configured, true);
-  assert.ok(!saved.api_hash_masked.includes('0123456789'));
-  assert.ok(saved.api_hash_masked.endsWith('cdef'));
+test('ArchiveStore Telegram config validates, masks api_hash, and imports channels', () =>
+  withTempEnv(({ dataDir }) => {
+    const store = new ArchiveStore({ dataDir });
+    assert.throws(() => store.saveTelegramConfig({ api_id: 'abc' }));
+    assert.throws(() => store.saveTelegramConfig({ api_hash: 'short' }));
+    const saved = store.saveTelegramConfig({
+      api_id: '12345678',
+      api_hash: '0123456789abcdef0123456789abcdef',
+      proxy: '127.0.0.1:1080',
+    });
+    assert.equal(saved.api_id_configured, true);
+    assert.equal(saved.api_hash_configured, true);
+    assert.ok(!saved.api_hash_masked.includes('0123456789'));
+    assert.ok(saved.api_hash_masked.endsWith('cdef'));
 
-  const imp = store.importTelegramChannels('https://t.me/NewTestChannel1\n@AnimotionArt');
-  assert.equal(imp.added, 1);
+    const imp = store.importTelegramChannels('https://t.me/NewTestChannel1\n@AnimotionArt');
+    assert.equal(imp.added, 1);
 
-  const cleared = store.clearTelegramConfig();
-  assert.equal(cleared.api_id_configured, false);
-  assert.equal(cleared.api_hash_configured, false);
-});
+    const cleared = store.clearTelegramConfig();
+    assert.equal(cleared.api_id_configured, false);
+    assert.equal(cleared.api_hash_configured, false);
+  }));
 
-test('ArchiveStore oneClickAutoScan scans drive label and searches Persian title', () => {
-  const store = new ArchiveStore();
-  const byDrive = store.oneClickAutoScan('D:');
-  assert.equal(byDrive.matched_drive?.label, 'D:');
-  assert.ok(byDrive.search.total_results >= 1);
+test('ArchiveStore oneClickAutoScan scans real existing drive and reports unreachable drive honestly', () =>
+  withTempEnv(async ({ tmpRoot, dataDir }) => {
+    const mediaRoot = path.join(tmpRoot, 'auto-scan-drv');
+    writeSizedFile(path.join(mediaRoot, 'Xian Ni', 'Xian.Ni.S01E01.1080p.mkv'), 'ep1');
+    const store = new ArchiveStore({ dataDir });
+    const drv = store.addCustomDrive({ path: mediaRoot, display_name: 'AutoScanDisk' });
 
-  const byDriveF = store.oneClickAutoScan('F:');
-  assert.equal(byDriveF.matched_drive?.label, 'F:');
-  assert.equal(store.drives.find((d) => d.label === 'F:')?.scan_status, 'completed');
+    const byDrive = store.oneClickAutoScan(drv.label);
+    assert.equal(byDrive.matched_drive?.label, drv.label);
+    assert.equal(byDrive.scan_started, true);
+    assert.equal(byDrive.scan_error, null);
+    await store.waitForActiveScan();
 
-  const byTitle = store.oneClickAutoScan('مرتد جاودانه');
-  assert.ok(byTitle.search.total_results >= 1);
-  assert.ok(byTitle.episode_summaries.length >= 1);
-});
+    const byTitle = store.oneClickAutoScan('مرتد جاودانه');
+    assert.ok(byTitle.search.total_results >= 1);
+    assert.ok(byTitle.episode_summaries.length >= 1);
 
-test('ArchiveStore getDriveReport returns UI-compatible summary fields', () => {
-  const store = new ArchiveStore();
-  const report = store.getDriveReport(1);
-  assert.ok(report.total_indexed_bytes > 0);
-  assert.ok(Array.isArray(report.extensions) && report.extensions.length > 0);
-  assert.equal(typeof report.duplicate_files, 'number');
-});
+    // Unreachable Windows-style path must NOT claim scan succeeded
+    const fakeWin = store.addCustomDrive({ path: 'Z:\\', display_name: 'Offline Z' });
+    const offline = store.oneClickAutoScan('Z:');
+    assert.equal(offline.scan_started, false);
+    assert.ok(offline.scan_error);
+    assert.equal(store.drives.find((d) => d.id === fakeWin.id)?.scan_status, 'never_scanned');
+  }));
 
-test('ArchiveStore adds custom drives by letter, prevents duplicates, deletes any drive, and restores defaults', () => {
-  const store = new ArchiveStore();
-  const added = store.addCustomDrive({ path: 'g', display_name: 'هارد انیمه', total_gb: 2000 });
-  assert.equal(added.path, 'G:\\');
-  assert.equal(added.label, 'G:');
-  assert.throws(() => store.addCustomDrive({ path: 'G:\\' }));
+test('ArchiveStore adds custom drives, prevents duplicates, and deletes cleanly', () =>
+  withTempEnv(({ dataDir }) => {
+    const store = new ArchiveStore({ dataDir });
+    const added = store.addCustomDrive({ path: 'g', display_name: 'هارد انیمه', total_gb: 2000 });
+    assert.equal(added.path, 'G:\\');
+    assert.equal(added.label, 'G:');
+    assert.throws(() => store.addCustomDrive({ path: 'G:\\' }));
 
-  const initialCount = store.drives.length;
-  store.deleteDrive(added.id);
-  assert.equal(store.drives.length, initialCount - 1);
-
-  // Can delete default drive too (e.g. F:)
-  const driveF = store.drives.find((d) => d.label === 'F:')!;
-  store.deleteDrive(driveF.id);
-  assert.equal(store.drives.find((d) => d.label === 'F:'), undefined);
-
-  // Restore defaults brings back only missing default drive(s)
-  const restored = store.restoreDefaultDrives();
-  assert.equal(restored.length, 1);
-  assert.equal(restored[0].label, 'F:');
-  assert.equal(store.restoreDefaultDrives().length, 0);
-});
+    store.deleteDrive(added.id);
+    assert.equal(store.drives.length, 0);
+  }));
 
 test('i18n dictionary supports 9 international languages with complete keys and RTL/LTR directions', async () => {
   const { createRequire } = await import('node:module');
@@ -205,86 +593,73 @@ test('i18n dictionary supports 9 international languages with complete keys and 
   assert.equal(i18n.t('en', 'nav_drives'), 'Drive Manager');
 });
 
-test('ArchiveStore analytics breakdown, safe JSON backup export, and bulk alias import work cleanly', () => {
-  const store = new ArchiveStore();
-  store.settings.tmdb_api_key = 'secret_tmdb_123';
+test('ArchiveStore analytics breakdown, bulk alias import, and custom real folders work cleanly', () =>
+  withTempEnv(({ tmpRoot, dataDir }) => {
+    const folder = path.join(tmpRoot, 'Kaiju No. 8 (2024)');
+    writeSizedFile(path.join(folder, 'Kaiju.No.8.S01E01.1080p.mkv'), 'k1');
+    writeSizedFile(path.join(folder, 'Kaiju.No.8.S01E02.1080p.mkv'), 'k2');
 
-  const analytics = store.getAnalyticsBreakdown();
-  assert.ok(analytics.by_type.length > 0);
-  assert.equal(analytics.drive_storage.length, store.drives.length);
+    const store = new ArchiveStore({ dataDir });
+    const added = store.addCustomFolder({
+      folder_path: folder,
+      title_en: 'Kaiju No. 8',
+      title_fa: 'کایجو شماره ۸',
+    });
+    assert.equal(added.files_added, 2);
+    assert.equal(store.listFolders().length, 1);
+    assert.throws(() => store.addCustomFolder({ folder_path: `${folder}${path.sep}` }));
 
-  const backup = store.exportArchiveBackup();
-  assert.equal(backup.version, '1.1.0');
-  assert.equal(backup.settings.tmdb_api_key, '***');
-  assert.ok(backup.drives.length >= 3);
+    const analytics = store.getAnalyticsBreakdown();
+    assert.ok(analytics.by_type.length > 0);
+    assert.equal(analytics.drive_storage.length, store.drives.length);
 
-  const imp = store.importAliasesBulk('Solo Leveling = سولو لولینگ = تک‌رو\nAttack on Titan = حمله به تایتان');
-  assert.equal(imp.added, 3);
-  const search = store.search('سولو لولینگ');
-  assert.ok(search.expanded_terms.some((t) => t.toLowerCase().includes('solo leveling')));
-});
+    const imp = store.importAliasesBulk('Kaiju No. 8 = کایجو');
+    assert.equal(imp.added, 1);
 
-test('ArchiveStore adds and deletes custom folders with optional episode ranges', () => {
-  const store = new ArchiveStore();
-  const initialFolderCount = store.listFolders().length;
+    const del = store.deleteFolder(folder);
+    assert.equal(del.removed_files, 2);
+    assert.equal(store.listFolders().length, 0);
+  }));
 
-  const added = store.addCustomFolder({
-    folder_path: 'G:\\Anime\\Kaiju No. 8 (2024)',
-    title_en: 'Kaiju No. 8',
-    title_fa: 'کایجو شماره ۸',
-    season: 1,
-    episode_from: 1,
-    episode_to: 4,
-    quality: '1080p',
-  });
-  assert.equal(added.files_added, 4);
-  assert.equal(store.listFolders().length, initialFolderCount + 1);
-  assert.ok(store.drives.some((d) => d.label === 'G:'));
-  assert.throws(() => store.addCustomFolder({ folder_path: 'G:\\Anime\\Kaiju No. 8 (2024)\\' }));
+test('ArchiveStore links multiple folders and auto-sequences overlapping episode numbers', () =>
+  withTempEnv(({ dataDir }) => {
+    const store = new ArchiveStore({ dataDir });
+    const p1 = store.importPickedFolder({
+      folder_path: 'I:\\Anime\\TestShow_Part1',
+      files: [
+        { name: 'Test.Show.S01E01.1080p.mkv', size_bytes: 1000 },
+        { name: 'Test.Show.S01E02.1080p.mkv', size_bytes: 1000 },
+      ],
+    });
+    const p2 = store.importPickedFolder({
+      folder_path: 'J:\\Backup\\TestShow_Part2',
+      files: [
+        { name: 'Test.Show.S01E01.1080p.mkv', size_bytes: 1000 },
+        { name: 'Test.Show.S01E02.1080p.mkv', size_bytes: 1000 },
+      ],
+    });
 
-  const del = store.deleteFolder('G:\\Anime\\Kaiju No. 8 (2024)');
-  assert.equal(del.removed_files, 4);
-  assert.equal(store.listFolders().length, initialFolderCount);
-});
+    const preview = store.previewLinkFolders({
+      folder_paths: [p1.folder!.folder_path, p2.folder!.folder_path],
+      unified_title_en: 'Test Show',
+      mode: 'auto_sequence',
+    });
+    assert.equal(preview.adjustments[1].episode_offset, 2);
+    assert.deepEqual(preview.episode_analysis.seasons[0].present_ranges, ['1-4']);
+    assert.equal(preview.episode_analysis.total_missing_episodes, 0);
 
-test('ArchiveStore links multiple folders and auto-sequences overlapping episode numbers', () => {
-  const store = new ArchiveStore();
-  store.addCustomFolder({
-    folder_path: 'D:\\Anime\\TestShow_Part1',
-    title_en: 'Test Show',
-    season: 1,
-    episode_from: 1,
-    episode_to: 4,
-  });
-  store.addCustomFolder({
-    folder_path: 'E:\\Backup\\TestShow_Part2',
-    title_en: 'Test Show Part 2',
-    season: 1,
-    episode_from: 1,
-    episode_to: 4,
-  });
-
-  const preview = store.previewLinkFolders({
-    folder_paths: ['D:\\Anime\\TestShow_Part1', 'E:\\Backup\\TestShow_Part2'],
-    unified_title_en: 'Test Show',
-    mode: 'auto_sequence',
-  });
-  assert.equal(preview.adjustments[1].episode_offset, 4);
-  assert.deepEqual(preview.episode_analysis.seasons[0].present_ranges, ['1-8']);
-  assert.equal(preview.episode_analysis.total_missing_episodes, 0);
-
-  const applied = store.linkAndAlignFolders({
-    folder_paths: ['D:\\Anime\\TestShow_Part1', 'E:\\Backup\\TestShow_Part2'],
-    unified_title_en: 'Test Show Unified',
-    unified_title_fa: 'نمایش آزمایشی',
-    mode: 'auto_sequence',
-  });
-  assert.equal(applied.connected_folders, 2);
-  assert.equal(applied.updated_files, 8);
-  assert.deepEqual(applied.episode_analysis.seasons[0].present_ranges, ['1-8']);
-  assert.equal(applied.episode_analysis.folders.length, 2);
-  assert.equal(applied.episode_analysis.total_duplicate_episodes, 0);
-});
+    const applied = store.linkAndAlignFolders({
+      folder_paths: [p1.folder!.folder_path, p2.folder!.folder_path],
+      unified_title_en: 'Test Show Unified',
+      unified_title_fa: 'نمایش آزمایشی',
+      mode: 'auto_sequence',
+    });
+    assert.equal(applied.connected_folders, 2);
+    assert.equal(applied.updated_files, 4);
+    assert.deepEqual(applied.episode_analysis.seasons[0].present_ranges, ['1-4']);
+    assert.equal(applied.episode_analysis.folders.length, 2);
+    assert.equal(applied.episode_analysis.total_duplicate_episodes, 0);
+  }));
 
 test('Releases module classifies artifacts, formats sizes, blocks path traversal, and scans local packages', () => {
   assert.equal(classifyReleaseArtifact('SmartMediaArchiveManager-Setup.exe').kind, 'setup_exe');
@@ -337,53 +712,50 @@ test('This PC picker helpers detect drives, build Windows MyComputer PowerShell 
   }
 });
 
-test('ArchiveStore imports picked drives and folders with real files and links them for episode alignment', () => {
-  const store = new ArchiveStore();
+test('ArchiveStore imports picked drives and folders with real file metadata and links them', () =>
+  withTempEnv(({ dataDir }) => {
+    const store = new ArchiveStore({ dataDir });
 
-  const drvRes = store.importPickedDrive({
-    folder_path: 'H:\\',
-    display_name: 'External Anime H',
-    files: [
-      { name: 'Sakamoto.Days.S01E01.1080p.mkv', size_bytes: 500_000_000, relative_path: 'Anime/Sakamoto Days/Sakamoto.Days.S01E01.1080p.mkv' },
-      { name: 'Sakamoto.Days.S01E02.1080p.mkv', size_bytes: 510_000_000, relative_path: 'Anime/Sakamoto Days/Sakamoto.Days.S01E02.1080p.mkv' },
-    ],
-  });
-  assert.equal(drvRes.created, true);
-  assert.equal(drvRes.drive.label, 'H:');
-  assert.equal(drvRes.files_added, 2);
+    const drvRes = store.importPickedDrive({
+      folder_path: 'H:\\',
+      display_name: 'External Anime H',
+      files: [
+        { name: 'Sakamoto.Days.S01E01.1080p.mkv', size_bytes: 500_000_000, relative_path: 'Anime/Sakamoto Days/Sakamoto.Days.S01E01.1080p.mkv' },
+        { name: 'Sakamoto.Days.S01E02.1080p.mkv', size_bytes: 510_000_000, relative_path: 'Anime/Sakamoto Days/Sakamoto.Days.S01E02.1080p.mkv' },
+      ],
+    });
+    assert.equal(drvRes.created, true);
+    assert.equal(drvRes.drive.label, 'H:');
+    assert.equal(drvRes.files_added, 2);
 
-  // Re-importing same drive updates/keeps cleanly without throwing
-  const drvRepeat = store.importPickedDrive({ folder_path: 'H:\\' });
-  assert.equal(drvRepeat.created, false);
+    const drvRepeat = store.importPickedDrive({ folder_path: 'H:\\' });
+    assert.equal(drvRepeat.created, false);
 
-  const p1 = store.importPickedFolder({
-    folder_path: 'I:\\Anime\\Dandadan Part 1',
-    files: [
-      { name: 'Dandadan.S01E01.1080p.mkv', size_bytes: 400_000_000 },
-      { name: 'Dandadan.S01E02.1080p.mkv', size_bytes: 400_000_000 },
-    ],
-  });
-  const p2 = store.importPickedFolder({
-    folder_path: 'J:\\Downloads\\Dandadan Part 2',
-    files: [
-      { name: 'Dandadan.S01E01.1080p.mkv', size_bytes: 400_000_000 },
-      { name: 'Dandadan.S01E02.1080p.mkv', size_bytes: 400_000_000 },
-    ],
-  });
+    const p1 = store.importPickedFolder({
+      folder_path: 'I:\\Anime\\Dandadan Part 1',
+      files: [
+        { name: 'Dandadan.S01E01.1080p.mkv', size_bytes: 400_000_000 },
+        { name: 'Dandadan.S01E02.1080p.mkv', size_bytes: 400_000_000 },
+      ],
+    });
+    const p2 = store.importPickedFolder({
+      folder_path: 'J:\\Downloads\\Dandadan Part 2',
+      files: [
+        { name: 'Dandadan.S01E01.1080p.mkv', size_bytes: 400_000_000 },
+        { name: 'Dandadan.S01E02.1080p.mkv', size_bytes: 400_000_000 },
+      ],
+    });
 
-  assert.equal(p1.files_added, 2);
-  assert.equal(p2.files_added, 2);
-  assert.ok(store.drives.some((d) => d.label === 'I:'));
-  assert.ok(store.drives.some((d) => d.label === 'J:'));
+    assert.equal(p1.files_added, 2);
+    assert.equal(p2.files_added, 2);
+    assert.ok(store.drives.some((d) => d.label === 'I:'));
+    assert.ok(store.drives.some((d) => d.label === 'J:'));
 
-  const linked = store.linkAndAlignFolders({
-    folder_paths: [p1.folder!.folder_path, p2.folder!.folder_path],
-    unified_title_en: 'Dandadan',
-    mode: 'auto_sequence',
-  });
-  assert.equal(linked.connected_folders, 2);
-  assert.deepEqual(linked.episode_analysis.seasons[0].present_ranges, ['1-4']);
-});
-
-
-
+    const linked = store.linkAndAlignFolders({
+      folder_paths: [p1.folder!.folder_path, p2.folder!.folder_path],
+      unified_title_en: 'Dandadan',
+      mode: 'auto_sequence',
+    });
+    assert.equal(linked.connected_folders, 2);
+    assert.deepEqual(linked.episode_analysis.seasons[0].present_ranges, ['1-4']);
+  }));

@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { DEFAULT_TELEGRAM_CHANNELS, extractTelegramHandles } from './anime_all.ts';
 import {
   ARCHIVE_EXTENSIONS,
@@ -17,6 +19,18 @@ import {
   parseMediaName,
   scoreCandidate,
 } from './metadata.ts';
+import {
+  appendAppLog,
+  atomicWriteJson,
+  ensureDataLayout,
+  isPathInsideRoot,
+  readJsonFile,
+  readPosterFromDisk,
+  redactSecrets,
+  resolveDataDir,
+  safeMoveFileNoOverwrite,
+  savePosterToDisk,
+} from './persistence.ts';
 
 const INDEXABLE_MEDIA_EXTS = new Set([
   ...VIDEO_EXTENSIONS,
@@ -25,6 +39,20 @@ const INDEXABLE_MEDIA_EXTS = new Set([
   ...BOOK_EXTENSIONS,
   ...AUDIO_EXTENSIONS,
   ...GAME_EXTENSIONS,
+]);
+
+const SKIP_DIR_NAMES = new Set([
+  '$recycle.bin',
+  'system volume information',
+  'recovery',
+  '$winreagent',
+  'found.000',
+  'msocache',
+  '.git',
+  'node_modules',
+  '.trash',
+  '.spotlight-v100',
+  '.fseventsd',
 ]);
 
 export interface DriveRecord {
@@ -73,6 +101,8 @@ export interface ScanSession {
   current_dir: string;
   started_at: string;
   finished_at: string | null;
+  pending_dirs?: string[];
+  seen_paths?: string[];
 }
 
 export interface LogEntry {
@@ -110,9 +140,30 @@ export interface OrganizerPlanItem {
   filename: string;
   source_path: string;
   proposed_dest: string;
+  size_bytes?: number;
   action: 'move_to_existing' | 'create_new_folder' | 'skip_duplicate' | 'needs_review';
   reason: string;
   media_item_id?: number | null;
+}
+
+export interface OrganizerMoveRecord {
+  from: string;
+  to: string;
+  filename: string;
+  size_bytes: number;
+  media_item_id: number;
+  created_media_item: boolean;
+  file_id: number;
+  drive_id: number;
+}
+
+export interface OrganizerBatch {
+  batch_id: string;
+  created_at: string;
+  incoming_folder: string;
+  target_root_folder: string;
+  moves: OrganizerMoveRecord[];
+  undone_at: string | null;
 }
 
 export interface PosterBlob {
@@ -142,14 +193,110 @@ export interface PickedFileInput {
   relative_path?: string;
 }
 
+interface PersistedStateV2 {
+  schema_version: 2;
+  saved_at: string;
+  drives: DriveRecord[];
+  mediaItems: MediaItemSummary[];
+  files: EpisodeFileRow[];
+  aliases: AliasRecord[];
+  sessions: ScanSession[];
+  logs: LogEntry[];
+  errors: ScanErrorEntry[];
+  settings: Record<string, string>;
+  telegramSources: TelegramSource[];
+  telegramConfig: {
+    api_id: string;
+    proxy: string;
+    channels: string[];
+    updated_at: string | null;
+  };
+  autopilotConfig: {
+    new_in: string;
+    dupes: boolean;
+    fetch: boolean;
+  };
+  posterUrls: Array<[number, string]>;
+  customFolders: CustomFolderRecord[];
+  organizerHistory: OrganizerBatch[];
+  nextId: {
+    drive: number;
+    media: number;
+    file: number;
+    alias: number;
+    session: number;
+    log: number;
+    error: number;
+    telegram: number;
+  };
+}
+
+interface CachedPreview {
+  preview_id: string;
+  incoming_folder: string;
+  target_root_folder: string;
+  created_at: string;
+  items: OrganizerPlanItem[];
+}
+
+export interface ArchiveStoreOptions {
+  dataDir?: string;
+}
+
 const GB = 1024 * 1024 * 1024;
-const TB = 1024 * GB;
 
 function nowIso(): string {
   return new Date().toISOString();
 }
 
+function getFsSpaceSync(targetPath: string): { total_bytes: number; free_bytes: number } {
+  try {
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      return { total_bytes: 0, free_bytes: 0 };
+    }
+    const statfs = (fs as unknown as { statfsSync?: (p: string) => { bsize: number; blocks: number; bavail: number } }).statfsSync;
+    if (typeof statfs === 'function') {
+      const s = statfs(targetPath);
+      const total = Number(s.blocks) * Number(s.bsize);
+      const free = Number(s.bavail) * Number(s.bsize);
+      if (Number.isFinite(total) && total > 0) {
+        return { total_bytes: Math.round(total), free_bytes: Math.max(0, Math.round(free)) };
+      }
+    }
+  } catch {
+    // ignore statfs errors on unsupported filesystems
+  }
+  return { total_bytes: 0, free_bytes: 0 };
+}
+
+async function getFsSpaceAsync(targetPath: string): Promise<{ total_bytes: number; free_bytes: number }> {
+  try {
+    const statfs = (fs.promises as unknown as { statfs?: (p: string) => Promise<{ bsize: number; blocks: number; bavail: number }> }).statfs;
+    if (typeof statfs === 'function') {
+      const s = await statfs(targetPath);
+      const total = Number(s.blocks) * Number(s.bsize);
+      const free = Number(s.bavail) * Number(s.bsize);
+      if (Number.isFinite(total) && total > 0) {
+        return { total_bytes: Math.round(total), free_bytes: Math.max(0, Math.round(free)) };
+      }
+    }
+  } catch {
+    // ignore statfs errors
+  }
+  return { total_bytes: 0, free_bytes: 0 };
+}
+
+function isPermissionOrSkipError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException)?.code || '';
+  return ['EACCES', 'EPERM', 'ENOENT', 'EBUSY', 'ENOTDIR', 'ELOOP', 'UNKNOWN'].includes(code);
+}
+
 export class ArchiveStore {
+  readonly dataDir: string;
+  readonly stateFile: string;
+  readonly postersDir: string;
+  readonly logsDir: string;
+
   drives: DriveRecord[] = [];
   mediaItems: MediaItemSummary[] = [];
   files: EpisodeFileRow[] = [];
@@ -161,7 +308,7 @@ export class ArchiveStore {
   telegramSources: TelegramSource[] = [];
   telegramConfig: {
     api_id: string;
-    api_hash: string;
+    api_hash: string; // Kept in memory ONLY (never saved to disk, logs, or backup)
     proxy: string;
     channels: string[];
     updated_at: string | null;
@@ -179,11 +326,16 @@ export class ArchiveStore {
   } = {
     new_in: 'در حال پخش',
     dupes: true,
-    fetch: true,
+    fetch: false,
   };
   posterBlobs = new Map<number, PosterBlob>();
   posterUrls = new Map<number, string>();
   customFolders: CustomFolderRecord[] = [];
+  organizerHistory: OrganizerBatch[] = [];
+
+  private lastPreview: CachedPreview | null = null;
+  private activeScanPromise: Promise<void> | null = null;
+  private pendingDriveQueue: Array<{ driveId: number; scanType: string }> = [];
 
   activeScan: {
     is_running: boolean;
@@ -194,11 +346,12 @@ export class ArchiveStore {
     processed_dirs: number;
     processed_files: number;
     new_files: number;
+    updated_files: number;
+    deleted_files: number;
     error_count: number;
     current_dir: string;
     pauseRequested: boolean;
     cancelRequested: boolean;
-    timer: ReturnType<typeof setInterval> | null;
   } = {
     is_running: false,
     status: 'idle',
@@ -208,11 +361,12 @@ export class ArchiveStore {
     processed_dirs: 0,
     processed_files: 0,
     new_files: 0,
+    updated_files: 0,
+    deleted_files: 0,
     error_count: 0,
     current_dir: '',
     pauseRequested: false,
     cancelRequested: false,
-    timer: null,
   };
 
   private nextId = {
@@ -226,15 +380,29 @@ export class ArchiveStore {
     telegram: 1,
   };
 
-  constructor() {
-    this.seed();
+  constructor(opts: ArchiveStoreOptions = {}) {
+    const layout = ensureDataLayout(opts.dataDir ? path.resolve(opts.dataDir) : resolveDataDir());
+    this.dataDir = layout.dataDir;
+    this.stateFile = layout.stateFile;
+    this.postersDir = layout.postersDir;
+    this.logsDir = layout.logsDir;
+
+    const loaded = this.loadFromDisk();
+    if (!loaded) {
+      this.seedBuiltinAliasesOnly();
+      this.save();
+    }
   }
 
-  private seed(): void {
-    const t = nowIso();
-    const tPrev = new Date(Date.now() - 1000 * 60 * 42).toISOString();
+  private getSecretValues(): string[] {
+    const list: string[] = [];
+    if (this.telegramConfig.api_hash) list.push(this.telegramConfig.api_hash);
+    if (this.settings.tmdb_api_key) list.push(this.settings.tmdb_api_key);
+    return list;
+  }
 
-    // Seed built-in aliases first
+  private seedBuiltinAliasesOnly(): void {
+    const t = nowIso();
     for (const [groupKey, names] of BUILTIN_ALIAS_GROUPS) {
       for (const name of names) {
         this.aliases.push({
@@ -250,362 +418,177 @@ export class ArchiveStore {
         });
       }
     }
+  }
 
-    // Seed drives (D:\ selected & scanned, E:\ scanned, F:\ unscanned)
-    this.drives = [
-      {
-        id: this.nextId.drive++,
-        path: 'D:\\',
-        label: 'D:',
-        display_name: 'آرشیو اصلی (D:\\)',
-        media_hint: 'anime',
-        notes: 'درایو پیش‌فرض انیمه و دونگهوا',
-        is_custom: false,
-        is_selected: true,
-        total_bytes: 4 * TB,
-        free_bytes: 1.2 * TB,
-        scan_status: 'completed',
-        last_scan_at: tPrev,
-        total_files: 0,
-        total_folders: 0,
-        total_media_items: 0,
-      },
-      {
-        id: this.nextId.drive++,
-        path: 'E:\\Archive\\',
-        label: 'E:',
-        display_name: 'هارد اکسترنال مانهوا و فیلم',
-        media_hint: 'manhwa',
-        notes: 'شامل آرشیو مانهوا (ZIP/CBZ) و فیلم‌ها',
-        is_custom: false,
-        is_selected: false,
-        total_bytes: 8 * TB,
-        free_bytes: 3.1 * TB,
-        scan_status: 'completed',
-        last_scan_at: tPrev,
-        total_files: 0,
-        total_folders: 0,
-        total_media_items: 0,
-      },
-      {
-        id: this.nextId.drive++,
-        path: 'F:\\Backup\\',
-        label: 'F:',
-        display_name: 'بکاپ اسکن‌نشده',
-        media_hint: '',
-        notes: 'هنوز اسکن نشده است',
-        is_custom: false,
-        is_selected: false,
-        total_bytes: 2 * TB,
-        free_bytes: 1.6 * TB,
-        scan_status: 'never_scanned',
-        last_scan_at: null,
-        total_files: 0,
-        total_folders: 0,
-        total_media_items: 0,
-      },
-    ];
-
-    const addMedia = (opts: {
-      canonical_key: string;
-      title_en: string;
-      title_fa: string;
-      title_latin?: string;
-      year: number | null;
-      media_type: string;
-      drive_id: number;
-      folder: string;
-      episodes?: Array<{ season: number; episode: number; quality: string; sizeMb: number; suffix?: string }>;
-      chapters?: Array<{ chapter: number; ext: string; sizeMb: number }>;
-      extraAliases?: string[];
-    }) => {
-      const id = this.nextId.media++;
-      const drive = this.drives.find((d) => d.id === opts.drive_id)!;
-      const itemFiles: EpisodeFileRow[] = [];
-
-      for (const ep of opts.episodes || []) {
-        const sStr = String(ep.season).padStart(2, '0');
-        const eStr = String(ep.episode).padStart(2, '0');
-        const fname = `${opts.title_en.replace(/\s+/g, '.')}.S${sStr}E${eStr}.${ep.quality}${ep.suffix || ''}.mkv`;
-        const f: EpisodeFileRow = {
-          id: this.nextId.file++,
-          media_item_id: id,
-          drive_id: opts.drive_id,
-          drive_label: drive.label,
-          folder_path: opts.folder,
-          path: `${opts.folder}\\${fname}`,
-          filename: fname,
-          extension: '.mkv',
-          size_bytes: Math.round(ep.sizeMb * 1024 * 1024),
-          parsed_season: ep.season,
-          parsed_episode: ep.episode,
-          parsed_chapter: null,
-          parsed_quality: ep.quality,
-          is_duplicate: false,
-          duplicate_group: null,
-        };
-        this.files.push(f);
-        itemFiles.push(f);
-      }
-
-      for (const ch of opts.chapters || []) {
-        const cStr = String(ch.chapter).padStart(3, '0');
-        const fname = `${opts.title_en.replace(/\s+/g, '_')}_Ch_${cStr}${ch.ext}`;
-        const f: EpisodeFileRow = {
-          id: this.nextId.file++,
-          media_item_id: id,
-          drive_id: opts.drive_id,
-          drive_label: drive.label,
-          folder_path: opts.folder,
-          path: `${opts.folder}\\${fname}`,
-          filename: fname,
-          extension: ch.ext,
-          size_bytes: Math.round(ch.sizeMb * 1024 * 1024),
-          parsed_season: null,
-          parsed_episode: null,
-          parsed_chapter: ch.chapter,
-          parsed_quality: '',
-          is_duplicate: false,
-          duplicate_group: null,
-        };
-        this.files.push(f);
-        itemFiles.push(f);
-      }
-
-      const item: MediaItemSummary = {
-        id,
-        canonical_key: opts.canonical_key,
-        title_en: opts.title_en,
-        title_fa: opts.title_fa,
-        title_latin: opts.title_latin || opts.title_en,
-        year: opts.year,
-        media_type: opts.media_type,
-        poster_path: '',
-        primary_folder_path: opts.folder,
-        primary_drive_id: opts.drive_id,
-        file_count: itemFiles.length,
-        seasons: Array.from(new Set(itemFiles.map((x) => x.parsed_season).filter((x): x is number => x !== null))).sort((a, b) => a - b),
-        qualities: Array.from(new Set(itemFiles.map((x) => x.parsed_quality).filter(Boolean))).sort(),
-        has_duplicates: false,
-        completeness_status: 'complete_so_far',
-        user_verified: true,
-        updated_at: tPrev,
-      };
-      this.mediaItems.push(item);
-
-      // Link aliases matching canonical_key
-      for (const a of this.aliases) {
-        if (a.group_key === opts.canonical_key) {
-          a.media_item_id = id;
+  private ensureBuiltinAliasesPresent(): void {
+    const t = nowIso();
+    for (const [groupKey, names] of BUILTIN_ALIAS_GROUPS) {
+      for (const name of names) {
+        const norm = normalizeForSearch(name);
+        if (!this.aliases.some((a) => a.group_key === groupKey && a.normalized_text === norm)) {
+          this.aliases.push({
+            id: this.nextId.alias++,
+            media_item_id: null,
+            group_key: groupKey,
+            alias_text: name,
+            normalized_text: norm,
+            language: detectLanguage(name),
+            source: 'builtin',
+            is_verified: true,
+            created_at: t,
+          });
         }
       }
-      for (const extra of opts.extraAliases || []) {
-        this.addAliasPair(opts.title_en, extra, id, 'learned', false);
-      }
-      this.recomputeMediaSummary(id);
-      return id;
+    }
+  }
+
+  private loadFromDisk(): boolean {
+    const saved = readJsonFile<PersistedStateV2>(this.stateFile);
+    if (!saved || saved.schema_version !== 2) return false;
+
+    this.drives = Array.isArray(saved.drives) ? saved.drives : [];
+    this.mediaItems = Array.isArray(saved.mediaItems) ? saved.mediaItems : [];
+    this.files = Array.isArray(saved.files) ? saved.files : [];
+    this.aliases = Array.isArray(saved.aliases) ? saved.aliases : [];
+    this.sessions = Array.isArray(saved.sessions) ? saved.sessions : [];
+    this.logs = Array.isArray(saved.logs) ? saved.logs : [];
+    this.errors = Array.isArray(saved.errors) ? saved.errors : [];
+    this.settings = { ...DEFAULT_SETTINGS, ...(saved.settings || {}) };
+    this.telegramSources = Array.isArray(saved.telegramSources) ? saved.telegramSources : [];
+    this.telegramConfig = {
+      api_id: saved.telegramConfig?.api_id || '',
+      api_hash: '', // Never persisted to disk
+      proxy: saved.telegramConfig?.proxy || '',
+      channels: Array.isArray(saved.telegramConfig?.channels) ? saved.telegramConfig.channels : [...DEFAULT_TELEGRAM_CHANNELS],
+      updated_at: saved.telegramConfig?.updated_at || null,
+    };
+    this.autopilotConfig = {
+      new_in: saved.autopilotConfig?.new_in || 'در حال پخش',
+      dupes: Boolean(saved.autopilotConfig?.dupes ?? true),
+      fetch: false,
+    };
+    this.posterUrls = new Map(Array.isArray(saved.posterUrls) ? saved.posterUrls : []);
+    this.customFolders = Array.isArray(saved.customFolders) ? saved.customFolders : [];
+    this.organizerHistory = Array.isArray(saved.organizerHistory) ? saved.organizerHistory : [];
+
+    // Re-sync nextId defensively so collisions never occur
+    const maxId = (arr: Array<{ id: number }>) => arr.reduce((m, x) => Math.max(m, Number(x.id) || 0), 0);
+    this.nextId = {
+      drive: Math.max(saved.nextId?.drive || 1, maxId(this.drives) + 1),
+      media: Math.max(saved.nextId?.media || 1, maxId(this.mediaItems) + 1),
+      file: Math.max(saved.nextId?.file || 1, maxId(this.files) + 1),
+      alias: Math.max(saved.nextId?.alias || 1, maxId(this.aliases) + 1),
+      session: Math.max(saved.nextId?.session || 1, maxId(this.sessions) + 1),
+      log: Math.max(saved.nextId?.log || 1, maxId(this.logs) + 1),
+      error: Math.max(saved.nextId?.error || 1, maxId(this.errors) + 1),
+      telegram: Math.max(saved.nextId?.telegram || 1, maxId(this.telegramSources) + 1),
     };
 
-    // 1. Cang Yuan Tu (Donghua — missing ep 4, duplicate ep 3 in 720p & 1080p)
-    addMedia({
-      canonical_key: 'cangyuantu',
-      title_en: 'Cang Yuan Tu',
-      title_fa: 'شکارچی شیطان',
-      year: 2023,
-      media_type: 'donghua',
-      drive_id: 1,
-      folder: 'D:\\Donghua\\Cang Yuan Tu - شکارچی شیطان (2023)',
-      episodes: [
-        { season: 1, episode: 1, quality: '1080p', sizeMb: 420 },
-        { season: 1, episode: 2, quality: '1080p', sizeMb: 410 },
-        { season: 1, episode: 3, quality: '1080p', sizeMb: 430 },
-        { season: 1, episode: 3, quality: '720p', sizeMb: 215, suffix: '.FarsiSub' },
-        { season: 1, episode: 5, quality: '1080p', sizeMb: 405 },
-        { season: 1, episode: 6, quality: '1080p', sizeMb: 418 },
-      ],
-    });
+    // If a previous run exited mid-scan, mark that session paused so user can resume cleanly
+    for (const s of this.sessions) {
+      if (s.status === 'running') {
+        s.status = 'paused';
+      }
+    }
+    for (const d of this.drives) {
+      if (d.scan_status === 'scanning') {
+        d.scan_status = 'paused';
+      }
+    }
 
-    // 2. Xian Ni / Renegade Immortal (Donghua — split across two drives!)
-    const xianNiId = addMedia({
-      canonical_key: 'xianni',
-      title_en: 'Xian Ni',
-      title_fa: 'مرتد جاودانه',
-      year: 2023,
-      media_type: 'donghua',
-      drive_id: 1,
-      folder: 'D:\\Donghua\\Xian Ni (2023)',
-      episodes: [
-        { season: 1, episode: 1, quality: '1080p', sizeMb: 380 },
-        { season: 1, episode: 2, quality: '1080p', sizeMb: 390 },
-        { season: 1, episode: 3, quality: '1080p', sizeMb: 385 },
-        { season: 1, episode: 4, quality: '1080p', sizeMb: 395 },
-      ],
-    });
-    // Second folder location on E:
-    this.files.push({
-      id: this.nextId.file++,
-      media_item_id: xianNiId,
-      drive_id: 2,
-      drive_label: 'E:',
-      folder_path: 'E:\\Archive\\Donghua_Extra\\Renegade Immortal',
-      path: 'E:\\Archive\\Donghua_Extra\\Renegade Immortal\\Renegade.Immortal.S01E05.2160p.mkv',
-      filename: 'Renegade.Immortal.S01E05.2160p.mkv',
-      extension: '.mkv',
-      size_bytes: 980 * 1024 * 1024,
-      parsed_season: 1,
-      parsed_episode: 5,
-      parsed_chapter: null,
-      parsed_quality: '2160p',
-      is_duplicate: false,
-      duplicate_group: null,
-    });
-    this.recomputeMediaSummary(xianNiId);
+    this.ensureBuiltinAliasesPresent();
+    return true;
+  }
 
-    // 3. Black Clover (Anime — complete S1, missing S2 ep 2)
-    addMedia({
-      canonical_key: 'blackclover',
-      title_en: 'Black Clover',
-      title_fa: 'شبدر سیاه',
-      year: 2017,
-      media_type: 'anime',
-      drive_id: 1,
-      folder: 'D:\\Anime\\Black Clover [شبدر سیاه]',
-      episodes: [
-        { season: 1, episode: 1, quality: '1080p', sizeMb: 310 },
-        { season: 1, episode: 2, quality: '1080p', sizeMb: 305 },
-        { season: 1, episode: 3, quality: '1080p', sizeMb: 315 },
-        { season: 2, episode: 1, quality: '1080p', sizeMb: 340 },
-        { season: 2, episode: 3, quality: '1080p', sizeMb: 338 },
-      ],
-    });
+  save(): void {
+    const safeSessions = this.sessions.slice(0, 40).map((s) => ({
+      ...s,
+      // Persist pending_dirs ONLY when paused so resume works across restarts
+      pending_dirs: s.status === 'paused' ? (s.pending_dirs || []) : undefined,
+      seen_paths: undefined,
+    }));
 
-    // 4. One Piece (Anime — typo alias "One Peice" & Persian "لوفی")
-    addMedia({
-      canonical_key: 'onepiece',
-      title_en: 'One Piece',
-      title_fa: 'وان پیس',
-      year: 1999,
-      media_type: 'anime',
-      drive_id: 1,
-      folder: 'D:\\Anime\\One Piece - وان پیس',
-      episodes: [
-        { season: 1, episode: 1, quality: '720p', sizeMb: 210 },
-        { season: 1, episode: 2, quality: '720p', sizeMb: 208 },
-        { season: 1, episode: 3, quality: '1080p', sizeMb: 390 },
-      ],
-    });
-
-    // 5. Hexed (Movie)
-    addMedia({
-      canonical_key: 'hexed',
-      title_en: 'Hexed',
-      title_fa: 'افسون',
-      year: 2024,
-      media_type: 'movie',
-      drive_id: 2,
-      folder: 'E:\\Archive\\Movies\\Hexed (2024)',
-      episodes: [{ season: 1, episode: 1, quality: '1080p', sizeMb: 1850 }],
-    });
-
-    // 6. Azure Legacy (Donghua sample chip)
-    addMedia({
-      canonical_key: 'azurelegacy',
-      title_en: 'Azure Legacy',
-      title_fa: 'میراث لاجوردی',
-      year: 2024,
-      media_type: 'donghua',
-      drive_id: 1,
-      folder: 'D:\\Donghua\\Azure Legacy (2024)',
-      episodes: [
-        { season: 1, episode: 1, quality: '1080p', sizeMb: 410 },
-        { season: 1, episode: 2, quality: '1080p', sizeMb: 405 },
-      ],
-      extraAliases: ['میراث لاجوردی'],
-    });
-
-    // 7. Solo Leveling (Manhwa ZIP/CBZ with missing chapter 4)
-    addMedia({
-      canonical_key: 'sololeveling',
-      title_en: 'Solo Leveling',
-      title_fa: 'سولو لولینگ',
-      year: 2018,
-      media_type: 'manhwa',
-      drive_id: 2,
-      folder: 'E:\\Archive\\Manhwa\\Solo Leveling',
-      chapters: [
-        { chapter: 1, ext: '.cbz', sizeMb: 28 },
-        { chapter: 2, ext: '.cbz', sizeMb: 31 },
-        { chapter: 3, ext: '.zip', sizeMb: 29 },
-        { chapter: 5, ext: '.cbz', sizeMb: 34 },
-        { chapter: 6, ext: '.rar', sizeMb: 33 },
-      ],
-      extraAliases: ['سولو لولینگ', 'تک‌رو'],
-    });
-
-    this.recomputeDriveStats();
-
-    // Seed initial scan sessions
-    this.sessions.push(
-      {
-        id: this.nextId.session++,
-        drive_id: 1,
-        drive_label: 'D:',
-        scan_type: 'incremental',
-        status: 'completed',
-        processed_dirs: 18,
-        processed_files: this.files.filter((f) => f.drive_id === 1).length,
-        new_files: this.files.filter((f) => f.drive_id === 1).length,
-        updated_files: 0,
-        deleted_files: 0,
-        renamed_files: 0,
-        error_count: 1,
-        current_dir: 'D:\\Anime',
-        started_at: tPrev,
-        finished_at: tPrev,
+    const payload: PersistedStateV2 = {
+      schema_version: 2,
+      saved_at: nowIso(),
+      drives: this.drives,
+      mediaItems: this.mediaItems,
+      files: this.files,
+      aliases: this.aliases,
+      sessions: safeSessions,
+      logs: this.logs.slice(0, 500),
+      errors: this.errors.slice(0, 500),
+      settings: this.settings,
+      telegramSources: this.telegramSources,
+      telegramConfig: {
+        api_id: this.telegramConfig.api_id,
+        // Never persist api_hash to disk
+        proxy: redactSecrets(this.telegramConfig.proxy),
+        channels: this.telegramConfig.channels,
+        updated_at: this.telegramConfig.updated_at,
       },
-      {
-        id: this.nextId.session++,
-        drive_id: 2,
-        drive_label: 'E:',
-        scan_type: 'full',
-        status: 'completed',
-        processed_dirs: 9,
-        processed_files: this.files.filter((f) => f.drive_id === 2).length,
-        new_files: this.files.filter((f) => f.drive_id === 2).length,
-        updated_files: 0,
-        deleted_files: 0,
-        renamed_files: 0,
-        error_count: 0,
-        current_dir: 'E:\\Archive\\Manhwa',
-        started_at: tPrev,
-        finished_at: tPrev,
-      },
-    );
+      autopilotConfig: this.autopilotConfig,
+      posterUrls: Array.from(this.posterUrls.entries()),
+      customFolders: this.customFolders,
+      organizerHistory: this.organizerHistory.slice(0, 100),
+      nextId: this.nextId,
+    };
 
-    // Seed activity logs & 1 benign scan error
-    this.logActivity('نسخه وب Smart Media Archive Manager با داده‌های نمونه آماده است.', 'action', 'system');
-    this.logActivity('درایو D:\\ و E:\\ با موفقیت ایندکس شدند (حالت فقط‌خواندنی فعال).', 'info', 'scanner');
-    this.logActivity('نام‌های جایگزین پیش‌فرض فارسی/انگلیسی بارگذاری شدند.', 'info', 'aliases');
-
-    this.errors.push({
-      id: this.nextId.error++,
-      drive_id: 1,
-      drive_label: 'D:',
-      path: 'D:\\System Volume Information',
-      message: 'دسترسی به پوشه سیستمی نادیده گرفته شد (بدون تغییر در فایل‌ها).',
-      created_at: tPrev,
-    });
+    try {
+      atomicWriteJson(this.stateFile, payload, 0o600);
+    } catch (err) {
+      appendAppLog(
+        this.dataDir,
+        'ERROR',
+        'persistence',
+        `Failed to save state: ${err instanceof Error ? err.message : String(err)}`,
+        this.getSecretValues(),
+      );
+    }
   }
 
   logActivity(message: string, level: 'info' | 'action' | 'error' = 'info', category = 'general'): void {
+    const safeMessage = redactSecrets(message, this.getSecretValues());
     this.logs.unshift({
       id: this.nextId.log++,
       level,
       category,
-      message,
+      message: safeMessage,
       created_at: nowIso(),
     });
     if (this.logs.length > 500) this.logs.length = 500;
+    appendAppLog(
+      this.dataDir,
+      level === 'error' ? 'ERROR' : 'INFO',
+      category,
+      safeMessage,
+      this.getSecretValues(),
+    );
+  }
+
+  // --- Poster Persistence ---
+  setPosterBlob(mediaId: number, data: Buffer, mime: string): { fileName: string; fullPath: string; mimeType: string } {
+    const saved = savePosterToDisk(this.dataDir, mediaId, data, mime);
+    this.posterBlobs.set(mediaId, { data, mime: saved.mimeType });
+    const item = this.mediaItems.find((m) => m.id === mediaId);
+    if (item) {
+      item.poster_path = `uploaded:${saved.fileName}`;
+      item.updated_at = nowIso();
+    }
+    this.save();
+    return saved;
+  }
+
+  getPosterBlob(mediaId: number): PosterBlob | null {
+    const mem = this.posterBlobs.get(mediaId);
+    if (mem) return mem;
+    const fromDisk = readPosterFromDisk(this.dataDir, mediaId);
+    if (fromDisk) {
+      const blob = { data: fromDisk.data, mime: fromDisk.mimeType };
+      this.posterBlobs.set(mediaId, blob);
+      return blob;
+    }
+    return null;
   }
 
   recomputeMediaSummary(mediaId: number): void {
@@ -621,7 +604,6 @@ export class ArchiveStore {
     item.completeness_status =
       analysis.total_missing_episodes > 0 || missingCh > 0 ? 'incomplete' : 'complete_so_far';
 
-    // Mark duplicate episode files
     const epBuckets = new Map<string, EpisodeFileRow[]>();
     for (const f of itemFiles) {
       if (f.parsed_episode !== null) {
@@ -831,6 +813,7 @@ export class ArchiveStore {
     }
     if (logIt) {
       this.logActivity(`نام جایگزین ثبت شد: ${pClean} = ${aClean}`, 'info', 'aliases');
+      this.save();
     }
     return {
       group_key: gk,
@@ -843,6 +826,7 @@ export class ArchiveStore {
     if (idx === -1) throw new Error('نام جایگزین یافت نشد.');
     const [removed] = this.aliases.splice(idx, 1);
     this.logActivity(`نام جایگزین حذف شد: ${removed.alias_text}`, 'info', 'aliases');
+    this.save();
   }
 
   // --- Search ---
@@ -1007,7 +991,7 @@ export class ArchiveStore {
     if (finalResults.length > 0) {
       msg = `${finalResults.length} اثر مرتبط با «${rawQ}» پیدا شد.`;
     } else if (scannedDrives.length === 0) {
-      msg = 'هنوز هیچ درایوی اسکن نشده است. لطفاً از بخش مدیریت درایوها یک درایو را انتخاب و اسکن کنید.';
+      msg = 'هنوز هیچ درایو واقعی اسکن نشده است. لطفاً از بخش مدیریت درایوها یک درایو یا پوشه را اضافه و اسکن کنید.';
     } else {
       msg = 'این اثر در درایوهای اسکن‌شده پیدا نشد.';
       if (unscannedDrives.length > 0) {
@@ -1045,10 +1029,11 @@ export class ArchiveStore {
     const rawPath = String(opts.path || '').trim();
     if (!rawPath) throw new Error('حرف یا مسیر درایو الزامی است.');
 
-    // Support entering just a drive letter like "g", "G:", or "G:\"
     let cleanPath = rawPath;
     if (/^[a-zA-Z]:?[\\/]?$/.test(rawPath)) {
       cleanPath = `${rawPath[0].toUpperCase()}:\\`;
+    } else if (process.platform !== 'win32' && rawPath.startsWith('/')) {
+      cleanPath = path.resolve(rawPath);
     }
 
     const norm = (p: string) => p.replace(/[\\/]+$/, '').toLowerCase();
@@ -1057,22 +1042,32 @@ export class ArchiveStore {
     }
 
     const driveLetterMatch = cleanPath.match(/^([a-zA-Z]):/);
-    const derivedLabel = driveLetterMatch ? `${driveLetterMatch[1].toUpperCase()}:` : cleanPath.slice(0, 12);
+    const derivedLabel = driveLetterMatch
+      ? `${driveLetterMatch[1].toUpperCase()}:`
+      : path.basename(cleanPath) || cleanPath.slice(0, 14);
     const lbl = opts.label?.trim() || derivedLabel;
-    const totalGb = Number(opts.total_gb);
-    const totalBytes = Number.isFinite(totalGb) && totalGb > 0 ? Math.round(totalGb * GB) : 1 * TB;
+
+    const realSpace = getFsSpaceSync(cleanPath);
+    const manualGb = Number(opts.total_gb);
+    const totalBytes =
+      realSpace.total_bytes > 0
+        ? realSpace.total_bytes
+        : Number.isFinite(manualGb) && manualGb > 0
+          ? Math.round(manualGb * GB)
+          : 0;
+    const freeBytes = realSpace.total_bytes > 0 ? realSpace.free_bytes : 0;
 
     const drv: DriveRecord = {
       id: this.nextId.drive++,
       path: cleanPath,
       label: lbl,
-      display_name: opts.display_name?.trim() || `درایو ${lbl}`,
+      display_name: opts.display_name?.trim() || lbl,
       media_hint: opts.media_hint || '',
       notes: opts.notes || '',
       is_custom: true,
       is_selected: opts.select !== false,
       total_bytes: totalBytes,
-      free_bytes: Math.round(totalBytes * 0.65),
+      free_bytes: freeBytes,
       scan_status: 'never_scanned',
       last_scan_at: null,
       total_files: 0,
@@ -1081,6 +1076,7 @@ export class ArchiveStore {
     };
     this.drives.push(drv);
     this.logActivity(`درایو جدید اضافه شد: ${drv.display_name} (${drv.path})`, 'action', 'drives');
+    this.save();
     return drv;
   }
 
@@ -1097,52 +1093,34 @@ export class ArchiveStore {
       this.files.filter((f) => f.drive_id === driveId).map((f) => f.media_item_id),
     );
     this.files = this.files.filter((f) => f.drive_id !== driveId);
+    this.customFolders = this.customFolders.filter((cf) => cf.drive_id !== driveId);
     this.sessions = this.sessions.filter((s) => s.drive_id !== driveId);
     this.errors = this.errors.filter((e) => e.drive_id !== driveId);
 
     for (const mid of affectedMedia) {
       this.recomputeMediaSummary(mid);
+      const m = this.mediaItems.find((x) => x.id === mid);
+      if (m && m.file_count === 0) {
+        this.mediaItems = this.mediaItems.filter((x) => x.id !== mid);
+      }
     }
     this.recomputeDriveStats();
     this.logActivity(`درایو «${target.display_name || target.label}» از فهرست حذف شد.`, 'action', 'drives');
+    this.save();
     return target;
   }
 
-  restoreDefaultDrives(): DriveRecord[] {
-    const defaults: Array<{ path: string; label: string; display_name: string; media_hint: string; total_bytes: number; free_bytes: number }> = [
-      { path: 'D:\\', label: 'D:', display_name: 'آرشیو اصلی (D:\\)', media_hint: 'anime', total_bytes: 4 * TB, free_bytes: 1.2 * TB },
-      { path: 'E:\\Archive\\', label: 'E:', display_name: 'هارد اکسترنال مانهوا و فیلم', media_hint: 'manhwa', total_bytes: 8 * TB, free_bytes: 3.1 * TB },
-      { path: 'F:\\Backup\\', label: 'F:', display_name: 'بکاپ اسکن‌نشده', media_hint: '', total_bytes: 2 * TB, free_bytes: 1.6 * TB },
-    ];
-    const norm = (p: string) => p.replace(/[\\/]+$/, '').toLowerCase();
-    const added: DriveRecord[] = [];
-    for (const def of defaults) {
-      if (this.drives.some((d) => norm(d.path) === norm(def.path) || d.label.toLowerCase() === def.label.toLowerCase())) continue;
-      const drv: DriveRecord = {
-        id: this.nextId.drive++,
-        path: def.path,
-        label: def.label,
-        display_name: def.display_name,
-        media_hint: def.media_hint,
-        notes: '',
-        is_custom: false,
-        is_selected: def.label === 'D:',
-        total_bytes: def.total_bytes,
-        free_bytes: def.free_bytes,
-        scan_status: 'never_scanned',
-        last_scan_at: null,
-        total_files: 0,
-        total_folders: 0,
-        total_media_items: 0,
-      };
-      this.drives.push(drv);
-      added.push(drv);
+  refreshDriveMetrics(): DriveRecord[] {
+    for (const d of this.drives) {
+      const space = getFsSpaceSync(d.path);
+      if (space.total_bytes > 0) {
+        d.total_bytes = space.total_bytes;
+        d.free_bytes = space.free_bytes;
+      }
     }
     this.recomputeDriveStats();
-    if (added.length) {
-      this.logActivity(`${added.length} درایو پیش‌فرض به فهرست بازگردانده شد.`, 'action', 'drives');
-    }
-    return added;
+    this.save();
+    return this.drives;
   }
 
   getDriveReport(driveId: number) {
@@ -1178,7 +1156,7 @@ export class ArchiveStore {
     };
   }
 
-  // --- Scanner simulation (supports pause / resume / cancel) ---
+  // --- REAL Asynchronous Recursive Filesystem Scanner ---
   getScanStatus() {
     return {
       is_running: this.activeScan.is_running,
@@ -1189,10 +1167,22 @@ export class ArchiveStore {
       processed_dirs: this.activeScan.processed_dirs,
       processed_files: this.activeScan.processed_files,
       new_files: this.activeScan.new_files,
+      updated_files: this.activeScan.updated_files,
+      deleted_files: this.activeScan.deleted_files,
       error_count: this.activeScan.error_count,
       current_dir: this.activeScan.current_dir,
-      recent_sessions: this.sessions.slice(0, 20),
+      recent_sessions: this.sessions.slice(0, 20).map((s) => ({
+        ...s,
+        pending_dirs: undefined,
+        seen_paths: undefined,
+      })),
     };
+  }
+
+  async waitForActiveScan(): Promise<void> {
+    if (this.activeScanPromise) {
+      await this.activeScanPromise;
+    }
   }
 
   startScan(driveIds: number[], scanType = 'incremental'): number[] {
@@ -1207,7 +1197,9 @@ export class ArchiveStore {
       throw new Error('هیچ درایوی برای اسکن انتخاب نشده است.');
     }
 
-    const first = targetDrives[0];
+    const [first, ...rest] = targetDrives;
+    this.pendingDriveQueue = rest.map((d) => ({ driveId: d.id, scanType }));
+
     const sess: ScanSession = {
       id: this.nextId.session++,
       drive_id: first.id,
@@ -1224,9 +1216,10 @@ export class ArchiveStore {
       current_dir: first.path,
       started_at: nowIso(),
       finished_at: null,
+      pending_dirs: [first.path],
     };
     this.sessions.unshift(sess);
-    this.runScanLoop(sess, first);
+    this.activeScanPromise = this.runScanLoop(sess, first);
     return [sess.id];
   }
 
@@ -1240,12 +1233,110 @@ export class ArchiveStore {
     }
     const drv = this.drives.find((d) => d.id === sess.drive_id);
     if (!drv) throw new Error('درایو مربوطه یافت نشد.');
+    if (!Array.isArray(sess.pending_dirs) || sess.pending_dirs.length === 0) {
+      sess.pending_dirs = [drv.path];
+    }
     sess.status = 'running';
-    this.runScanLoop(sess, drv);
+    this.activeScanPromise = this.runScanLoop(sess, drv);
     return sess.id;
   }
 
-  private runScanLoop(sess: ScanSession, drv: DriveRecord): void {
+  private recordScanError(drv: DriveRecord, sess: ScanSession, targetPath: string, message: string): void {
+    const safeMsg = redactSecrets(message, this.getSecretValues());
+    this.errors.unshift({
+      id: this.nextId.error++,
+      drive_id: drv.id,
+      drive_label: drv.label,
+      path: targetPath,
+      message: safeMsg,
+      created_at: nowIso(),
+    });
+    if (this.errors.length > 500) this.errors.length = 500;
+    sess.error_count += 1;
+    this.activeScan.error_count = sess.error_count;
+    appendAppLog(this.dataDir, 'WARN', 'scanner', `[${drv.label}] ${targetPath}: ${safeMsg}`, this.getSecretValues());
+  }
+
+  private findOrCreateMediaForFile(
+    drv: DriveRecord,
+    folderPath: string,
+    filename: string,
+    parsed: ReturnType<typeof parseMediaName>,
+  ): MediaItemSummary {
+    const folderBase = path.basename(folderPath);
+    const parentBase = path.basename(path.dirname(folderPath));
+    // If folder is named like "Season 1", "S02", "S1", use parent folder for series title
+    const isSeasonSub = /^(?:season\s*\d+|s\d{1,2}|فصل\s*[\d۰-۹]+|part\s*\d+|specials?|extras?)$/i.test(folderBase);
+    const titleSource = isSeasonSub && parentBase && parentBase !== path.basename(drv.path)
+      ? parentBase
+      : folderBase && folderBase !== path.basename(drv.path)
+        ? folderBase
+        : filename;
+
+    const folderParsed = parseMediaName(titleSource, false, folderPath);
+    const titleEn = (folderParsed.title_en || parsed.title_en || titleSource).trim();
+    const titleFa = (folderParsed.title_fa || parsed.title_fa || '').trim();
+    const mediaType = folderParsed.media_type_hint || parsed.media_type_hint || drv.media_hint || 'anime';
+    const year = folderParsed.year || parsed.year || null;
+
+    // 1. Check alias groups first (links Persian/English/Romaji names automatically!)
+    const aliasGroup =
+      this.findGroupKeyForText(titleEn) ||
+      (titleFa ? this.findGroupKeyForText(titleFa) : null) ||
+      (parsed.title_en ? this.findGroupKeyForText(parsed.title_en) : null);
+
+    const canonicalKey = aliasGroup || compactKey(titleEn || titleFa || filename) || `media${this.nextId.media}`;
+
+    let media = this.mediaItems.find((m) => m.canonical_key === canonicalKey);
+    if (!media && aliasGroup) {
+      const linkedAlias = this.aliases.find((a) => a.group_key === aliasGroup && a.media_item_id !== null);
+      if (linkedAlias?.media_item_id) {
+        media = this.mediaItems.find((m) => m.id === linkedAlias.media_item_id);
+      }
+    }
+
+    if (media) {
+      if (!media.title_fa && titleFa) media.title_fa = titleFa;
+      if (!media.year && year) media.year = year;
+      media.updated_at = nowIso();
+      return media;
+    }
+
+    const newId = this.nextId.media++;
+    media = {
+      id: newId,
+      canonical_key: canonicalKey,
+      title_en: titleEn || titleFa || filename,
+      title_fa: titleFa,
+      title_latin: titleEn || filename,
+      year,
+      media_type: mediaType,
+      poster_path: '',
+      primary_folder_path: folderPath,
+      primary_drive_id: drv.id,
+      file_count: 0,
+      seasons: [],
+      qualities: [],
+      has_duplicates: false,
+      completeness_status: 'complete_so_far',
+      user_verified: false,
+      updated_at: nowIso(),
+    };
+    this.mediaItems.push(media);
+
+    // Link existing builtin/user aliases matching this group
+    for (const a of this.aliases) {
+      if (a.group_key === canonicalKey && a.media_item_id === null) {
+        a.media_item_id = newId;
+      }
+    }
+    if (titleEn && titleFa) {
+      this.addAliasPair(titleEn, titleFa, newId, 'learned', false);
+    }
+    return media;
+  }
+
+  private async runScanLoop(sess: ScanSession, drv: DriveRecord): Promise<void> {
     drv.scan_status = 'scanning';
     this.activeScan = {
       is_running: true,
@@ -1256,61 +1347,305 @@ export class ArchiveStore {
       processed_dirs: sess.processed_dirs,
       processed_files: sess.processed_files,
       new_files: sess.new_files,
+      updated_files: sess.updated_files,
+      deleted_files: sess.deleted_files,
       error_count: sess.error_count,
-      current_dir: drv.path,
+      current_dir: sess.current_dir || drv.path,
       pauseRequested: false,
       cancelRequested: false,
-      timer: null,
     };
 
-    const folders = [`${drv.path}Anime`, `${drv.path}Donghua`, `${drv.path}Movies`, `${drv.path}Manhwa`];
-    const totalTarget = Math.max(drv.total_files, 12);
-    this.logActivity(`اسکن ${sess.scan_type === 'full' ? 'کامل' : 'افزایشی'} درایو ${drv.label} آغاز شد.`, 'action', 'scanner');
+    this.logActivity(`اسکن واقعی ${sess.scan_type === 'full' ? 'کامل' : 'افزایشی'} درایو ${drv.label} (${drv.path}) آغاز شد.`, 'action', 'scanner');
 
-    this.activeScan.timer = setInterval(() => {
-      if (this.activeScan.pauseRequested) {
-        if (this.activeScan.timer) clearInterval(this.activeScan.timer);
-        this.activeScan.is_running = false;
-        this.activeScan.status = 'paused';
-        this.activeScan.timer = null;
-        sess.status = 'paused';
-        drv.scan_status = 'paused';
-        this.logActivity(`اسکن درایو ${drv.label} موقتاً متوقف شد (قابل ادامه).`, 'info', 'scanner');
-        return;
+    const rootResolved = path.resolve(drv.path);
+    try {
+      const rootStat = await fs.promises.stat(rootResolved);
+      if (!rootStat.isDirectory()) {
+        throw new Error('مسیر انتخاب‌شده یک پوشه یا درایو معتبر نیست.');
       }
-      if (this.activeScan.cancelRequested) {
-        if (this.activeScan.timer) clearInterval(this.activeScan.timer);
-        this.activeScan.is_running = false;
-        this.activeScan.status = 'cancelled';
-        this.activeScan.timer = null;
-        sess.status = 'cancelled';
-        drv.scan_status = drv.last_scan_at ? 'completed' : 'never_scanned';
-        this.logActivity(`اسکن درایو ${drv.label} لغو شد.`, 'info', 'scanner');
-        return;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.recordScanError(drv, sess, rootResolved, `دسترسی به مسیر اصلی ممکن نشد: ${msg}`);
+      sess.status = 'failed';
+      sess.finished_at = nowIso();
+      drv.scan_status = 'failed';
+      this.activeScan.is_running = false;
+      this.activeScan.status = 'failed';
+      this.pendingDriveQueue = [];
+      this.save();
+      return;
+    }
+
+    // Refresh real disk capacity when available
+    const space = await getFsSpaceAsync(rootResolved);
+    if (space.total_bytes > 0) {
+      drv.total_bytes = space.total_bytes;
+      drv.free_bytes = space.free_bytes;
+    }
+
+    const queue: string[] = Array.isArray(sess.pending_dirs) && sess.pending_dirs.length
+      ? [...sess.pending_dirs]
+      : [rootResolved];
+
+    const seenPaths = new Set<string>(sess.seen_paths || []);
+    const existingByPath = new Map<string, EpisodeFileRow>();
+    const pathNorm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    for (const f of this.files) {
+      if (f.drive_id === drv.id) {
+        existingByPath.set(pathNorm(path.resolve(f.path)), f);
+      }
+    }
+
+    const touchedMediaIds = new Set<number>();
+    let opsSinceYield = 0;
+    let opsSinceSave = 0;
+
+    const yieldIfNeeded = async () => {
+      opsSinceYield += 1;
+      if (opsSinceYield >= 16) {
+        opsSinceYield = 0;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    };
+
+    try {
+      while (queue.length > 0) {
+        if (this.activeScan.pauseRequested) {
+          sess.status = 'paused';
+          sess.pending_dirs = queue;
+          sess.seen_paths = Array.from(seenPaths);
+          drv.scan_status = 'paused';
+          this.activeScan.is_running = false;
+          this.activeScan.status = 'paused';
+          this.pendingDriveQueue = [];
+          for (const mid of touchedMediaIds) this.recomputeMediaSummary(mid);
+          this.recomputeDriveStats();
+          this.logActivity(`اسکن درایو ${drv.label} متوقف شد (${queue.length} پوشه باقی‌مانده برای ادامه).`, 'info', 'scanner');
+          this.save();
+          return;
+        }
+        if (this.activeScan.cancelRequested) {
+          sess.status = 'cancelled';
+          sess.pending_dirs = undefined;
+          sess.seen_paths = undefined;
+          drv.scan_status = drv.last_scan_at ? 'completed' : 'never_scanned';
+          this.activeScan.is_running = false;
+          this.activeScan.status = 'cancelled';
+          this.pendingDriveQueue = [];
+          for (const mid of touchedMediaIds) this.recomputeMediaSummary(mid);
+          this.recomputeDriveStats();
+          this.logActivity(`اسکن درایو ${drv.label} لغو شد.`, 'info', 'scanner');
+          this.save();
+          return;
+        }
+
+        const currentDir = queue.shift()!;
+        sess.current_dir = currentDir;
+        this.activeScan.current_dir = currentDir;
+
+        let dirHandle: fs.Dir;
+        try {
+          dirHandle = await fs.promises.opendir(currentDir);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.recordScanError(drv, sess, currentDir, `خطای دسترسی به پوشه (نادیده گرفته شد): ${msg}`);
+          await yieldIfNeeded();
+          continue;
+        }
+
+        sess.processed_dirs += 1;
+        this.activeScan.processed_dirs = sess.processed_dirs;
+
+        try {
+          for await (const dirent of dirHandle) {
+            if (this.activeScan.pauseRequested || this.activeScan.cancelRequested) {
+              // Put current directory back so resume re-checks remaining entries safely
+              queue.unshift(currentDir);
+              break;
+            }
+
+            const fullPath = path.join(currentDir, dirent.name);
+
+            if (dirent.isDirectory()) {
+              if (!SKIP_DIR_NAMES.has(dirent.name.toLowerCase())) {
+                queue.push(fullPath);
+              }
+              await yieldIfNeeded();
+              continue;
+            }
+
+            if (dirent.isSymbolicLink()) {
+              await yieldIfNeeded();
+              continue;
+            }
+
+            if (!dirent.isFile()) {
+              await yieldIfNeeded();
+              continue;
+            }
+
+            const ext = path.extname(dirent.name).toLowerCase();
+            if (!INDEXABLE_MEDIA_EXTS.has(ext)) {
+              await yieldIfNeeded();
+              continue;
+            }
+
+            let stat: fs.Stats;
+            try {
+              stat = await fs.promises.stat(fullPath);
+            } catch (err) {
+              if (isPermissionOrSkipError(err)) {
+                this.recordScanError(drv, sess, fullPath, `خواندن فایل ممکن نشد: ${err instanceof Error ? err.message : String(err)}`);
+                continue;
+              }
+              throw err;
+            }
+
+            const normFull = pathNorm(path.resolve(fullPath));
+            seenPaths.add(normFull);
+            sess.processed_files += 1;
+            this.activeScan.processed_files = sess.processed_files;
+
+            const existing = existingByPath.get(normFull);
+            if (existing) {
+              if (existing.size_bytes !== stat.size) {
+                existing.size_bytes = stat.size;
+                sess.updated_files += 1;
+                this.activeScan.updated_files = sess.updated_files;
+                touchedMediaIds.add(existing.media_item_id);
+              }
+            } else {
+              const parsed = parseMediaName(dirent.name, true, currentDir);
+              const media = this.findOrCreateMediaForFile(drv, currentDir, dirent.name, parsed);
+              const epNum = parsed.episode ?? parsed.abs_episode;
+              const seasonNum = parsed.season ?? (epNum !== null ? 1 : null);
+
+              const row: EpisodeFileRow = {
+                id: this.nextId.file++,
+                media_item_id: media.id,
+                drive_id: drv.id,
+                drive_label: drv.label,
+                folder_path: currentDir,
+                path: fullPath,
+                filename: dirent.name,
+                extension: ext,
+                size_bytes: stat.size,
+                parsed_season: seasonNum,
+                parsed_episode: epNum,
+                parsed_chapter: parsed.chapter,
+                parsed_quality: parsed.quality || '',
+                is_duplicate: false,
+                duplicate_group: null,
+              };
+              this.files.push(row);
+              existingByPath.set(normFull, row);
+              sess.new_files += 1;
+              this.activeScan.new_files = sess.new_files;
+              touchedMediaIds.add(media.id);
+            }
+
+            opsSinceSave += 1;
+            if (opsSinceSave >= 250) {
+              opsSinceSave = 0;
+              sess.pending_dirs = queue;
+              for (const mid of touchedMediaIds) this.recomputeMediaSummary(mid);
+              this.recomputeDriveStats();
+              this.save();
+            }
+
+            await yieldIfNeeded();
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.recordScanError(drv, sess, currentDir, `خطا حین خواندن پوشه: ${msg}`);
+        }
       }
 
-      sess.processed_dirs += 1;
-      sess.processed_files = Math.min(totalTarget, sess.processed_files + Math.ceil(totalTarget / 4));
-      const folderIdx = (sess.processed_dirs - 1) % folders.length;
-      sess.current_dir = folders[folderIdx];
-
-      this.activeScan.processed_dirs = sess.processed_dirs;
-      this.activeScan.processed_files = sess.processed_files;
-      this.activeScan.current_dir = sess.current_dir;
-
-      if (sess.processed_files >= totalTarget) {
-        if (this.activeScan.timer) clearInterval(this.activeScan.timer);
-        this.activeScan.is_running = false;
-        this.activeScan.status = 'idle';
-        this.activeScan.timer = null;
-        sess.status = 'completed';
-        sess.finished_at = nowIso();
-        drv.scan_status = 'completed';
-        drv.last_scan_at = sess.finished_at;
-        this.recomputeDriveStats();
-        this.logActivity(`اسکن درایو ${drv.label} با موفقیت کامل شد (${sess.processed_files} فایل بررسی شد).`, 'action', 'scanner');
+      // Check for deleted files on disk when performing a full scan
+      if (sess.scan_type === 'full') {
+        const beforeCount = this.files.length;
+        const surviving: EpisodeFileRow[] = [];
+        for (const f of this.files) {
+          if (f.drive_id === drv.id) {
+            const k = pathNorm(path.resolve(f.path));
+            if (!seenPaths.has(k)) {
+              sess.deleted_files += 1;
+              touchedMediaIds.add(f.media_item_id);
+              continue;
+            }
+          }
+          surviving.push(f);
+        }
+        if (surviving.length !== beforeCount) {
+          this.files = surviving;
+        }
+        this.activeScan.deleted_files = sess.deleted_files;
       }
-    }, 650);
+
+      for (const mid of touchedMediaIds) {
+        this.recomputeMediaSummary(mid);
+        const m = this.mediaItems.find((x) => x.id === mid);
+        if (m && m.file_count === 0) {
+          this.mediaItems = this.mediaItems.filter((x) => x.id !== mid);
+        }
+      }
+      this.recomputeDriveStats();
+
+      sess.status = 'completed';
+      sess.finished_at = nowIso();
+      sess.pending_dirs = undefined;
+      sess.seen_paths = undefined;
+      drv.scan_status = 'completed';
+      drv.last_scan_at = sess.finished_at;
+
+      this.activeScan.is_running = false;
+      this.activeScan.status = 'idle';
+
+      this.logActivity(
+        `اسکن واقعی درایو ${drv.label} کامل شد: ${sess.processed_files} فایل بررسی، ${sess.new_files} جدید، ${sess.updated_files} تغییر، ${sess.deleted_files} حذف‌شده، ${sess.error_count} خطا.`,
+        'action',
+        'scanner',
+      );
+      this.save();
+
+      // Continue with next queued selected drive if any
+      const nextJob = this.pendingDriveQueue.shift();
+      if (nextJob) {
+        const nextDrive = this.drives.find((d) => d.id === nextJob.driveId);
+        if (nextDrive) {
+          const nextSess: ScanSession = {
+            id: this.nextId.session++,
+            drive_id: nextDrive.id,
+            drive_label: nextDrive.label,
+            scan_type: nextJob.scanType,
+            status: 'running',
+            processed_dirs: 0,
+            processed_files: 0,
+            new_files: 0,
+            updated_files: 0,
+            deleted_files: 0,
+            renamed_files: 0,
+            error_count: 0,
+            current_dir: nextDrive.path,
+            started_at: nowIso(),
+            finished_at: null,
+            pending_dirs: [nextDrive.path],
+          };
+          this.sessions.unshift(nextSess);
+          await this.runScanLoop(nextSess, nextDrive);
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.recordScanError(drv, sess, drv.path, `خطای غیرمنتظره اسکن: ${msg}`);
+      sess.status = 'failed';
+      sess.finished_at = nowIso();
+      drv.scan_status = 'failed';
+      this.activeScan.is_running = false;
+      this.activeScan.status = 'failed';
+      this.pendingDriveQueue = [];
+      this.save();
+    }
   }
 
   requestPause(): boolean {
@@ -1325,29 +1660,76 @@ export class ArchiveStore {
     return true;
   }
 
-  // --- Organizer (Preview first!) ---
+  // --- REAL Organizer (Preview -> Explicit Confirmation -> Safe Move -> Undo) ---
   previewIncomingFolder(incomingFolder: string, targetRootFolder = '') {
-    const cleanInc = incomingFolder.trim().replace(/[\\/]+$/, '');
-    const targetRoot = targetRootFolder.trim().replace(/[\\/]+$/, '') || 'D:\\Archive';
+    const cleanInc = String(incomingFolder || '').trim();
+    if (!cleanInc) {
+      throw new Error('لطفاً مسیر پوشه فایل‌های جدید (Downloads) را وارد کنید.');
+    }
+    const incResolved = path.resolve(cleanInc);
+    if (!fs.existsSync(incResolved)) {
+      throw new Error(`پوشه ورودی پیدا نشد: ${cleanInc}`);
+    }
+    const incStat = fs.statSync(incResolved);
+    if (!incStat.isDirectory()) {
+      throw new Error(`مسیر ورودی یک پوشه نیست: ${cleanInc}`);
+    }
 
-    const sampleIncoming = [
-      'Cang.Yuan.Tu.S01E04.1080p.FarsiSub.mkv',
-      'Cang.Yuan.Tu.S01E03.1080p.mkv',
-      'Solo_Leveling_Ch_004.cbz',
-      'Demon.Slayer.S04E01.1080p.mkv',
-      'Unknown_Clip_99.mp4',
-    ];
+    const defaultTarget = this.drives[0]?.path || path.join(path.dirname(incResolved), 'OrganizedArchive');
+    const targetRoot = path.resolve(targetRootFolder.trim() || defaultTarget);
 
-    const items: OrganizerPlanItem[] = sampleIncoming.map((filename) => {
-      const sourcePath = `${cleanInc}\\${filename}`;
-      const parsed = parseMediaName(filename, true, cleanInc);
-      const searchQ = parsed.title_en || parsed.title_fa;
+    // Collect real files (top-level + nested inside incoming folder)
+    const discoveredFiles: Array<{ fullPath: string; filename: string; sizeBytes: number }> = [];
+    const stack = [incResolved];
+    while (stack.length > 0) {
+      const cur = stack.shift()!;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(cur, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const ent of entries) {
+        if (ent.name.includes('.smam-copy-')) continue;
+        const full = path.join(cur, ent.name);
+        if (ent.isDirectory()) {
+          if (!SKIP_DIR_NAMES.has(ent.name.toLowerCase())) stack.push(full);
+          continue;
+        }
+        if (!ent.isFile()) continue;
+        const ext = path.extname(ent.name).toLowerCase();
+        if (!INDEXABLE_MEDIA_EXTS.has(ext)) continue;
+        try {
+          const st = fs.statSync(full);
+          discoveredFiles.push({ fullPath: full, filename: ent.name, sizeBytes: st.size });
+        } catch {
+          continue;
+        }
+      }
+    }
 
-      if (!searchQ || searchQ.toLowerCase().includes('unknown')) {
+    const items: OrganizerPlanItem[] = discoveredFiles.map(({ fullPath, filename, sizeBytes }) => {
+      const parsed = parseMediaName(filename, true, path.dirname(fullPath));
+      const searchQ = (parsed.title_en || parsed.title_fa || '').trim();
+
+      if (sizeBytes === 0) {
         return {
           filename,
-          source_path: sourcePath,
-          proposed_dest: `${targetRoot}\\Unsorted\\${filename}`,
+          source_path: fullPath,
+          proposed_dest: path.join(targetRoot, 'Unsorted', filename),
+          size_bytes: sizeBytes,
+          action: 'needs_review',
+          reason: 'حجم فایل صفر بایت است — نیاز به بررسی دستی.',
+          media_item_id: null,
+        };
+      }
+
+      if (!searchQ || searchQ.length < 2 || searchQ.toLowerCase().includes('unknown')) {
+        return {
+          filename,
+          source_path: fullPath,
+          proposed_dest: path.join(targetRoot, 'Unsorted', filename),
+          size_bytes: sizeBytes,
           action: 'needs_review',
           reason: 'نام اثر با اطمینان کافی تشخیص داده نشد — نیاز به بررسی دستی.',
           media_item_id: null,
@@ -1357,7 +1739,21 @@ export class ArchiveStore {
       const found = this.search(searchQ, { limit: 1 });
       if (found.results.length > 0 && Number(found.results[0].score) >= 75) {
         const hit = found.results[0] as { id: number; title_en: string; locations: Array<{ folder_path: string }> };
-        const destFolder = hit.locations[0]?.folder_path || `${targetRoot}\\${hit.title_en}`;
+        const destFolder = hit.locations[0]?.folder_path || path.join(targetRoot, hit.title_en);
+        const proposedDest = path.join(destFolder, filename);
+
+        if (fs.existsSync(proposedDest)) {
+          return {
+            filename,
+            source_path: fullPath,
+            proposed_dest: proposedDest,
+            size_bytes: sizeBytes,
+            action: 'skip_duplicate',
+            reason: 'فایل با همین نام از قبل در مقصد وجود دارد (بازنویسی مجاز نیست).',
+            media_item_id: hit.id,
+          };
+        }
+
         const existingSameEp =
           parsed.episode !== null &&
           this.files.some(
@@ -1369,33 +1765,79 @@ export class ArchiveStore {
         if (existingSameEp) {
           return {
             filename,
-            source_path: sourcePath,
-            proposed_dest: `${destFolder}\\${filename}`,
+            source_path: fullPath,
+            proposed_dest: proposedDest,
+            size_bytes: sizeBytes,
             action: 'skip_duplicate',
             reason: `قسمت S${parsed.season ?? 1}E${parsed.episode} از قبل در آرشیو موجود است.`,
             media_item_id: hit.id,
           };
         }
+
+        const existingSameCh =
+          parsed.chapter !== null &&
+          this.files.some((f) => f.media_item_id === hit.id && f.parsed_chapter === parsed.chapter);
+        if (existingSameCh) {
+          return {
+            filename,
+            source_path: fullPath,
+            proposed_dest: proposedDest,
+            size_bytes: sizeBytes,
+            action: 'skip_duplicate',
+            reason: `چپتر ${parsed.chapter} از قبل در آرشیو موجود است.`,
+            media_item_id: hit.id,
+          };
+        }
+
         return {
           filename,
-          source_path: sourcePath,
-          proposed_dest: `${destFolder}\\${filename}`,
+          source_path: fullPath,
+          proposed_dest: proposedDest,
+          size_bytes: sizeBytes,
           action: 'move_to_existing',
           reason: `اثر «${hit.title_en}» در آرشیو پیدا شد — انتقال به پوشه موجود.`,
           media_item_id: hit.id,
         };
       }
 
-      const folderName = parsed.year ? `${parsed.title_en} (${parsed.year})` : parsed.title_en;
+      const folderName = (parsed.year ? `${parsed.title_en} (${parsed.year})` : parsed.title_en)
+        .replace(/[<>:"/\\|?*]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const bucket = parsed.media_type_hint || 'Anime';
+      const proposedDest = path.join(targetRoot, bucket, folderName, filename);
+
+      if (fs.existsSync(proposedDest)) {
+        return {
+          filename,
+          source_path: fullPath,
+          proposed_dest: proposedDest,
+          size_bytes: sizeBytes,
+          action: 'skip_duplicate',
+          reason: 'فایل با همین نام از قبل در مقصد وجود دارد (بازنویسی مجاز نیست).',
+          media_item_id: null,
+        };
+      }
+
       return {
         filename,
-        source_path: sourcePath,
-        proposed_dest: `${targetRoot}\\${parsed.media_type_hint || 'Anime'}\\${folderName}\\${filename}`,
+        source_path: fullPath,
+        proposed_dest: proposedDest,
+        size_bytes: sizeBytes,
         action: 'create_new_folder',
-        reason: 'اثر جدید در آرشیو — ساخت پوشه استاندارد پیشنهاد می‌شود.',
+        reason: 'اثر جدید در آرشیو — ساخت پوشه استاندارد و انتقال ایمن پیشنهاد می‌شود.',
         media_item_id: null,
       };
     });
+
+    const previewId = `prev_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    this.lastPreview = {
+      preview_id: previewId,
+      incoming_folder: incResolved,
+      target_root_folder: targetRoot,
+      created_at: nowIso(),
+      items,
+    };
 
     const summary = {
       total: items.length,
@@ -1405,102 +1847,283 @@ export class ArchiveStore {
       needs_review: items.filter((x) => x.action === 'needs_review').length,
     };
 
-    return { incoming_folder: cleanInc, target_root_folder: targetRoot, summary, items };
+    return {
+      preview_id: previewId,
+      incoming_folder: incResolved,
+      target_root_folder: targetRoot,
+      summary,
+      items,
+    };
   }
 
-  applyOrganizerPlan(items: OrganizerPlanItem[], userConfirmed: boolean) {
+  getOrganizerHistory() {
+    return this.organizerHistory.slice(0, 50);
+  }
+
+  applyOrganizerPlan(items: OrganizerPlanItem[], userConfirmed: boolean, previewId?: string) {
     if (this.settings.read_only_mode?.toLowerCase() === 'true') {
       throw new Error('حالت فقط‌خواندنی فعال است. برای انتقال فایل ابتدا این گزینه را در تنظیمات خاموش کنید.');
     }
     if (!userConfirmed) {
       throw new Error('تأیید صریح کاربر برای اجرای انتقال الزامی است.');
     }
-    let moved = 0;
-    let skipped = 0;
-    for (const it of items) {
-      if (it.action === 'move_to_existing' || it.action === 'create_new_folder') {
-        const parsed = parseMediaName(it.filename, true, it.proposed_dest);
-        const destDir = it.proposed_dest.replace(/[\\/][^\\/]+$/, '');
-        if (it.media_item_id) {
-          const item = this.mediaItems.find((m) => m.id === it.media_item_id);
-          if (item) {
-            this.files.push({
-              id: this.nextId.file++,
-              media_item_id: item.id,
-              drive_id: item.primary_drive_id || 1,
-              drive_label: this.drives.find((d) => d.id === (item.primary_drive_id || 1))?.label || 'D:',
-              folder_path: destDir,
-              path: it.proposed_dest,
-              filename: it.filename,
-              extension: parsed.extension || '.mkv',
-              size_bytes: 350 * 1024 * 1024,
-              parsed_season: parsed.season,
-              parsed_episode: parsed.episode,
-              parsed_chapter: parsed.chapter,
-              parsed_quality: parsed.quality,
-              is_duplicate: false,
-              duplicate_group: null,
-            });
-            this.recomputeMediaSummary(item.id);
-          }
-        } else {
-          const mid = this.nextId.media++;
-          const newItem: MediaItemSummary = {
-            id: mid,
-            canonical_key: compactKey(parsed.title_en || it.filename),
-            title_en: parsed.title_en || it.filename,
-            title_fa: parsed.title_fa || '',
-            title_latin: parsed.title_en || it.filename,
-            year: parsed.year,
-            media_type: parsed.media_type_hint || 'anime',
-            poster_path: '',
-            primary_folder_path: destDir,
-            primary_drive_id: 1,
-            file_count: 1,
-            seasons: parsed.season ? [parsed.season] : [1],
-            qualities: parsed.quality ? [parsed.quality] : [],
-            has_duplicates: false,
-            completeness_status: 'complete_so_far',
-            user_verified: false,
-            updated_at: nowIso(),
-          };
-          this.mediaItems.push(newItem);
-          this.files.push({
-            id: this.nextId.file++,
-            media_item_id: mid,
-            drive_id: 1,
-            drive_label: 'D:',
-            folder_path: destDir,
-            path: it.proposed_dest,
-            filename: it.filename,
-            extension: parsed.extension || '.mkv',
-            size_bytes: 320 * 1024 * 1024,
-            parsed_season: parsed.season ?? 1,
-            parsed_episode: parsed.episode ?? 1,
-            parsed_chapter: parsed.chapter,
-            parsed_quality: parsed.quality,
-            is_duplicate: false,
-            duplicate_group: null,
-          });
-          this.recomputeMediaSummary(mid);
-        }
-        moved++;
-      } else {
-        skipped++;
-      }
+    if (!this.lastPreview) {
+      throw new Error('ابتدا باید پیش‌نمایش پوشه ورودی را اجرا کنید.');
     }
+    if (previewId && previewId !== this.lastPreview.preview_id) {
+      throw new Error('پیش‌نمایش منقضی شده است؛ لطفاً دوباره پیش‌نمایش بگیرید.');
+    }
+
+    const previewSourceMap = new Map(
+      this.lastPreview.items.map((p) => [path.resolve(p.source_path), p]),
+    );
+
+    const moves: OrganizerMoveRecord[] = [];
+    const errors: Array<{ source_path: string; dest_path: string; message: string }> = [];
+    let skipped = 0;
+
+    for (const reqItem of items) {
+      if (reqItem.action !== 'move_to_existing' && reqItem.action !== 'create_new_folder') {
+        skipped++;
+        continue;
+      }
+
+      const srcResolved = path.resolve(reqItem.source_path);
+      const previewed = previewSourceMap.get(srcResolved);
+      if (!previewed || !isPathInsideRoot(srcResolved, this.lastPreview.incoming_folder)) {
+        errors.push({
+          source_path: reqItem.source_path,
+          dest_path: reqItem.proposed_dest,
+          message: 'فایل در پیش‌نمایش تأییدشده وجود ندارد.',
+        });
+        continue;
+      }
+
+      // Always move to the exact server-computed destination from the preview
+      const dstResolved = path.resolve(previewed.proposed_dest);
+      if (fs.existsSync(dstResolved)) {
+        skipped++;
+        errors.push({
+          source_path: srcResolved,
+          dest_path: dstResolved,
+          message: 'فایل مقصد از قبل وجود دارد (بازنویسی انجام نشد).',
+        });
+        continue;
+      }
+
+      let realSize = 0;
+      try {
+        const st = fs.lstatSync(srcResolved);
+        if (!st.isFile()) {
+          skipped++;
+          continue;
+        }
+        realSize = st.size;
+      } catch (err) {
+        errors.push({
+          source_path: srcResolved,
+          dest_path: dstResolved,
+          message: err instanceof Error ? err.message : String(err),
+        });
+        continue;
+      }
+
+      try {
+        safeMoveFileNoOverwrite(srcResolved, dstResolved);
+      } catch (err) {
+        errors.push({
+          source_path: srcResolved,
+          dest_path: dstResolved,
+          message: err instanceof Error ? err.message : String(err),
+        });
+        continue;
+      }
+
+      const destDir = path.dirname(dstResolved);
+      const parsed = parseMediaName(previewed.filename, true, destDir);
+      let mediaItemId: number;
+      let createdMediaItem = false;
+      let driveId: number;
+
+      if (previewed.media_item_id && this.mediaItems.some((m) => m.id === previewed.media_item_id)) {
+        const existingMedia = this.mediaItems.find((m) => m.id === previewed.media_item_id)!;
+        mediaItemId = existingMedia.id;
+        driveId = existingMedia.primary_drive_id || (this.drives[0]?.id ?? 0);
+      } else {
+        const matchingDrive = this.drives.find((d) => isPathInsideRoot(dstResolved, d.path));
+        driveId = matchingDrive?.id ?? (this.drives[0]?.id ?? 0);
+        const mid = this.nextId.media++;
+        const newItem: MediaItemSummary = {
+          id: mid,
+          canonical_key: compactKey(parsed.title_en || previewed.filename) || `media${mid}`,
+          title_en: parsed.title_en || previewed.filename,
+          title_fa: parsed.title_fa || '',
+          title_latin: parsed.title_en || previewed.filename,
+          year: parsed.year,
+          media_type: parsed.media_type_hint || 'anime',
+          poster_path: '',
+          primary_folder_path: destDir,
+          primary_drive_id: driveId,
+          file_count: 0,
+          seasons: parsed.season ? [parsed.season] : [],
+          qualities: parsed.quality ? [parsed.quality] : [],
+          has_duplicates: false,
+          completeness_status: 'complete_so_far',
+          user_verified: false,
+          updated_at: nowIso(),
+        };
+        this.mediaItems.push(newItem);
+        mediaItemId = mid;
+        createdMediaItem = true;
+      }
+
+      const driveLabel = this.drives.find((d) => d.id === driveId)?.label || path.parse(dstResolved).root || 'LOCAL';
+      const fileId = this.nextId.file++;
+      this.files.push({
+        id: fileId,
+        media_item_id: mediaItemId,
+        drive_id: driveId,
+        drive_label: driveLabel,
+        folder_path: destDir,
+        path: dstResolved,
+        filename: previewed.filename,
+        extension: path.extname(previewed.filename).toLowerCase(),
+        size_bytes: realSize,
+        parsed_season: parsed.season,
+        parsed_episode: parsed.episode ?? parsed.abs_episode,
+        parsed_chapter: parsed.chapter,
+        parsed_quality: parsed.quality || '',
+        is_duplicate: false,
+        duplicate_group: null,
+      });
+      this.recomputeMediaSummary(mediaItemId);
+
+      moves.push({
+        from: srcResolved,
+        to: dstResolved,
+        filename: previewed.filename,
+        size_bytes: realSize,
+        media_item_id: mediaItemId,
+        created_media_item: createdMediaItem,
+        file_id: fileId,
+        drive_id: driveId,
+      });
+    }
+
+    let batchId: string | null = null;
+    if (moves.length > 0) {
+      batchId = `batch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      this.organizerHistory.unshift({
+        batch_id: batchId,
+        created_at: nowIso(),
+        incoming_folder: this.lastPreview.incoming_folder,
+        target_root_folder: this.lastPreview.target_root_folder,
+        moves,
+        undone_at: null,
+      });
+      if (this.organizerHistory.length > 100) this.organizerHistory.length = 100;
+    }
+
+    this.lastPreview = null;
     this.recomputeDriveStats();
-    this.logActivity(`مرتب‌سازی امن اجرا شد: ${moved} فایل ثبت و سازمان‌دهی شد (${skipped} رد شد).`, 'action', 'organizer');
-    return { moved_count: moved, skipped_count: skipped, error_count: 0 };
+    this.logActivity(
+      `مرتب‌سازی واقعی اجرا شد: ${moves.length} فایل منتقل شد (${skipped} رد شد، ${errors.length} خطا).`,
+      errors.length > 0 && moves.length === 0 ? 'error' : 'action',
+      'organizer',
+    );
+    this.save();
+
+    return {
+      batch_id: batchId,
+      moved_count: moves.length,
+      skipped_count: skipped,
+      error_count: errors.length,
+      errors,
+      moves,
+    };
   }
 
-  // --- Telegram Module (Phase 6 isolated + API ID / API Hash setup) ---
+  undoOrganizerBatch(batchId?: string) {
+    const batch = batchId
+      ? this.organizerHistory.find((b) => b.batch_id === batchId)
+      : this.organizerHistory.find((b) => !b.undone_at);
+
+    if (!batch) {
+      throw new Error('هیچ عملیات انتقالی برای برگرداندن (Undo) پیدا نشد.');
+    }
+    if (batch.undone_at) {
+      throw new Error('این عملیات قبلاً برگردانده شده است.');
+    }
+
+    let restored = 0;
+    let skipped = 0;
+    const errors: Array<{ from: string; to: string; message: string }> = [];
+    const affectedMedia = new Set<number>();
+
+    for (const move of [...batch.moves].reverse()) {
+      if (!fs.existsSync(move.to)) {
+        skipped++;
+        errors.push({ from: move.to, to: move.from, message: 'فایل در مقصد فعلی پیدا نشد.' });
+        continue;
+      }
+      if (fs.existsSync(move.from)) {
+        skipped++;
+        errors.push({ from: move.to, to: move.from, message: 'فایلی در مسیر قبلی وجود دارد (بازنویسی انجام نشد).' });
+        continue;
+      }
+      try {
+        safeMoveFileNoOverwrite(move.to, move.from);
+        this.files = this.files.filter((f) => f.id !== move.file_id);
+        affectedMedia.add(move.media_item_id);
+        restored++;
+      } catch (err) {
+        errors.push({
+          from: move.to,
+          to: move.from,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    for (const mid of affectedMedia) {
+      this.recomputeMediaSummary(mid);
+      const m = this.mediaItems.find((x) => x.id === mid);
+      if (m && m.file_count === 0) {
+        this.mediaItems = this.mediaItems.filter((x) => x.id !== mid);
+      }
+    }
+
+    if (restored > 0 && skipped === 0 && errors.length === 0) {
+      batch.undone_at = nowIso();
+    } else if (restored > 0) {
+      batch.undone_at = nowIso();
+    }
+
+    this.recomputeDriveStats();
+    this.logActivity(
+      `برگرداندن (Undo) انتقال انجام شد: ${restored} فایل به مسیر اصلی بازگشت (${skipped} رد شد، ${errors.length} خطا).`,
+      'action',
+      'organizer',
+    );
+    this.save();
+
+    return {
+      batch_id: batch.batch_id,
+      restored_count: restored,
+      skipped_count: skipped,
+      error_count: errors.length,
+      errors,
+    };
+  }
+
+  // --- Telegram Module (Config & channel management only; MTProto not bundled in Node app) ---
   getTelegramStatus() {
     const hash = this.telegramConfig.api_hash;
     const maskedHash = hash ? `••••••${hash.slice(-4)}` : '';
     return {
-      phase: 'phase_6_module_ready',
+      phase: 'config_only_no_mtproto',
       telethon_installed: false,
+      live_search_available: false,
       saved_messages_mode: 'read_only',
       api_id_configured: Boolean(this.telegramConfig.api_id),
       api_id_value: this.telegramConfig.api_id ? `${this.telegramConfig.api_id.slice(0, 2)}••••` : '',
@@ -1510,7 +2133,8 @@ export class ArchiveStore {
       channels: this.telegramConfig.channels,
       updated_at: this.telegramConfig.updated_at,
       sources: this.telegramSources,
-      message: 'ماژول تلگرام آماده است. api_id و api_hash شما فقط در نشست جاری نگهداری می‌شوند و در لاگ‌ها ثبت نمی‌گردند.',
+      message:
+        'جست‌وجو و دانلود زنده تلگرام (MTProto/Telethon) در این نسخه Node.js فعال نیست. مقادیر api_hash فقط در حافظه نشست جاری نگهداری می‌شوند و هرگز روی دیسک، لاگ یا فایل backup ذخیره نمی‌شوند.',
     };
   }
 
@@ -1530,10 +2154,11 @@ export class ArchiveStore {
     }
 
     if (apiId) this.telegramConfig.api_id = apiId;
-    if (apiHash) this.telegramConfig.api_hash = apiHash;
+    if (apiHash) this.telegramConfig.api_hash = apiHash; // Memory only
     this.telegramConfig.proxy = proxy;
     this.telegramConfig.updated_at = nowIso();
-    this.logActivity('تنظیمات اتصال تلگرام (api_id / api_hash) به‌روزرسانی شد.', 'action', 'telegram');
+    this.logActivity('تنظیمات اتصال تلگرام به‌روزرسانی شد (api_hash فقط در حافظه نشست است).', 'action', 'telegram');
+    this.save();
     return this.getTelegramStatus();
   }
 
@@ -1543,6 +2168,7 @@ export class ArchiveStore {
     this.telegramConfig.proxy = '';
     this.telegramConfig.updated_at = nowIso();
     this.logActivity('اطلاعات اتصال تلگرام پاک شد.', 'info', 'telegram');
+    this.save();
     return this.getTelegramStatus();
   }
 
@@ -1558,13 +2184,15 @@ export class ArchiveStore {
         added++;
       }
     }
-    this.logActivity(`${added} کانال جدید به فهرست جست‌وجوی تلگرام اضافه شد.`, 'action', 'telegram');
+    this.logActivity(`${added} کانال جدید به فهرست تلگرام اضافه شد.`, 'action', 'telegram');
+    this.save();
     return { added, total: this.telegramConfig.channels.length, channels: this.telegramConfig.channels };
   }
 
   removeTelegramChannel(channel: string) {
     const target = channel.replace(/^@/, '').toLowerCase();
     this.telegramConfig.channels = this.telegramConfig.channels.filter((c) => c.toLowerCase() !== target);
+    this.save();
     return { channels: this.telegramConfig.channels };
   }
 
@@ -1572,7 +2200,6 @@ export class ArchiveStore {
     const cleanQ = query.trim();
     if (!cleanQ) throw new Error('لطفاً نام اثر یا درایو را وارد کنید.');
 
-    // Detect if the user entered a drive letter or drive name (e.g. D:, D:\, E:)
     const lowerQ = cleanQ.toLowerCase();
     const matchedDrive = this.drives.find(
       (d) =>
@@ -1582,23 +2209,22 @@ export class ArchiveStore {
         d.display_name.toLowerCase().includes(lowerQ),
     );
 
-    let scannedDrive: DriveRecord | null = null;
+    let scanStarted = false;
+    let scanError: string | null = null;
     if (matchedDrive) {
       matchedDrive.is_selected = true;
-      matchedDrive.scan_status = 'completed';
-      matchedDrive.last_scan_at = nowIso();
-      scannedDrive = matchedDrive;
-      this.logActivity(`اسکن خودکار درایو ${matchedDrive.label} با نام «${cleanQ}» انجام شد.`, 'action', 'scanner');
-    } else {
-      // Search first; if any matching media lives on an unscanned/selected drive, refresh stats
-      for (const d of this.drives) {
-        if (d.is_selected && d.scan_status === 'never_scanned') {
-          d.scan_status = 'completed';
-          d.last_scan_at = nowIso();
-          scannedDrive = d;
+      if (fs.existsSync(matchedDrive.path)) {
+        try {
+          if (!this.activeScan.is_running) {
+            this.startScan([matchedDrive.id], 'incremental');
+            scanStarted = true;
+          }
+        } catch (err) {
+          scanError = err instanceof Error ? err.message : String(err);
         }
+      } else {
+        scanError = `مسیر درایو ${matchedDrive.path} روی این سیستم در دسترس نیست.`;
       }
-      this.recomputeDriveStats();
     }
 
     const searchRes = matchedDrive
@@ -1637,9 +2263,11 @@ export class ArchiveStore {
             total_results: items.length,
             scanned_drives_count: this.drives.filter((d) => d.scan_status === 'completed').length,
             unscanned_drives: [],
-            message: items.length
-              ? `درایو ${matchedDrive.label} اسکن و بررسی شد: ${items.length} اثر ایندکس‌شده پیدا شد.`
-              : `درایو ${matchedDrive.label} اسکن شد اما هنوز اثری در آن ثبت نشده است.`,
+            message: scanError
+              ? scanError
+              : scanStarted
+                ? `اسکن واقعی درایو ${matchedDrive.label} آغاز شد (${items.length} اثر فعلی در ایندکس).`
+                : `${items.length} اثر ایندکس‌شده در درایو ${matchedDrive.label} موجود است.`,
           };
         })()
       : this.search(cleanQ, { driveId: null });
@@ -1662,12 +2290,15 @@ export class ArchiveStore {
       .filter(Boolean);
 
     if (!matchedDrive) {
-      this.logActivity(`جست‌وجو و بررسی خودکار برای «${cleanQ}» انجام شد (${searchRes.total_results} نتیجه).`, 'action', 'search');
+      this.logActivity(`جست‌وجو برای «${cleanQ}» انجام شد (${searchRes.total_results} نتیجه).`, 'action', 'search');
+      this.save();
     }
 
     return {
       query: cleanQ,
-      matched_drive: scannedDrive ? { id: scannedDrive.id, label: scannedDrive.label, path: scannedDrive.path } : null,
+      matched_drive: matchedDrive ? { id: matchedDrive.id, label: matchedDrive.label, path: matchedDrive.path } : null,
+      scan_started: scanStarted,
+      scan_error: scanError,
       search: searchRes,
       episode_summaries: episodeSummaries,
     };
@@ -1703,11 +2334,13 @@ export class ArchiveStore {
     };
     this.telegramSources.unshift(src);
     this.logActivity(`منبع تلگرام/وب‌سایت ثبت شد: ${src.title}`, 'action', 'telegram');
+    this.save();
     return src;
   }
 
   removeTelegramSource(id: number): void {
     this.telegramSources = this.telegramSources.filter((s) => s.id !== id);
+    this.save();
   }
 
   getAnalyticsBreakdown() {
@@ -1737,7 +2370,7 @@ export class ArchiveStore {
       .sort((a, b) => b.items - a.items);
 
     const drive_storage = this.drives.map((d) => {
-      const used = Math.max(0, d.total_bytes - d.free_bytes);
+      const used = d.total_bytes > 0 ? Math.max(0, d.total_bytes - d.free_bytes) : 0;
       const used_percent = d.total_bytes > 0 ? Math.min(100, Math.round((used / d.total_bytes) * 100)) : 0;
       return {
         id: d.id,
@@ -1755,7 +2388,7 @@ export class ArchiveStore {
 
   exportArchiveBackup() {
     const safeSettings = { ...this.settings };
-    if (safeSettings.tmdb_api_key) safeSettings.tmdb_api_key = '***';
+    if (safeSettings.tmdb_api_key) safeSettings.tmdb_api_key = '[REDACTED]';
 
     const missing_episodes = this.mediaItems
       .map((item) => analyzeEpisodesForItem(item, this.files.filter((f) => f.media_item_id === item.id)))
@@ -1767,9 +2400,11 @@ export class ArchiveStore {
       version: '1.1.0',
       drives: this.drives,
       media_items: this.mediaItems,
+      files_count: this.files.length,
       aliases: this.aliases,
       telegram_channels: this.telegramConfig.channels,
       missing_episodes,
+      organizer_history: this.organizerHistory,
       settings: safeSettings,
     };
   }
@@ -1797,6 +2432,7 @@ export class ArchiveStore {
     }
     if (added > 0) {
       this.logActivity(`${added} نام جایگزین به‌صورت گروهی وارد شد.`, 'action', 'aliases');
+      this.save();
     }
     return { added };
   }
@@ -1827,7 +2463,7 @@ export class ArchiveStore {
     for (const cf of this.customFolders) {
       const k = this.normFolderPath(cf.folder_path);
       if (!k) continue;
-      const b: FolderBucket = {
+      map.set(k, {
         folder_path: cf.folder_path,
         drive_id: cf.drive_id,
         drive_label: cf.drive_label,
@@ -1840,8 +2476,7 @@ export class ArchiveStore {
         qualities: new Set(),
         file_count: 0,
         total_bytes: 0,
-      };
-      map.set(k, b);
+      });
     }
 
     for (const f of this.files) {
@@ -1927,22 +2562,7 @@ export class ArchiveStore {
       throw new Error(`پوشه «${cleanPath}» قبلاً در آرشیو ثبت شده است.`);
     }
 
-    let drive = opts.drive_id ? this.drives.find((d) => d.id === Number(opts.drive_id)) : undefined;
-    if (!drive) {
-      const letterMatch = cleanPath.match(/^([a-zA-Z]):/);
-      if (letterMatch) {
-        const lbl = `${letterMatch[1].toUpperCase()}:`;
-        drive = this.drives.find((d) => d.label.toLowerCase() === lbl.toLowerCase());
-        if (!drive) {
-          drive = this.addCustomDrive({ path: `${lbl}\\`, label: lbl, select: true });
-        }
-      } else {
-        drive = this.drives[0];
-      }
-    }
-    if (!drive) {
-      drive = this.addCustomDrive({ path: 'D:\\', label: 'D:', select: true });
-    }
+    const drive = this.resolveOrCreateDriveForPath(cleanPath, opts.drive_id);
 
     let mediaItem: MediaItemSummary | undefined;
     if (opts.attach_media_id) {
@@ -1994,51 +2614,57 @@ export class ArchiveStore {
     };
     this.customFolders.push(customRec);
 
+    // Index REAL files if the folder exists on disk (never fabricate synthetic .mkv rows!)
     let filesAdded = 0;
-    const epFrom = opts.episode_from != null && opts.episode_from !== undefined ? Number(opts.episode_from) : NaN;
-    const epTo = opts.episode_to != null && opts.episode_to !== undefined ? Number(opts.episode_to) : NaN;
-    const seasonNum = opts.season && Number(opts.season) > 0 ? Number(opts.season) : 1;
-    const quality = String(opts.quality || '1080p').trim() || '1080p';
-
-    if (Number.isFinite(epFrom) && Number.isFinite(epTo) && epFrom >= 1 && epTo >= epFrom) {
-      if (epTo - epFrom > 500) {
-        throw new Error('حداکثر ۵۰۰ قسمت در هر مرحله قابل ثبت است.');
-      }
-      const sStr = String(seasonNum).padStart(2, '0');
-      const slug = (mediaItem.title_en || 'Media').replace(/\s+/g, '.');
-      for (let ep = epFrom; ep <= epTo; ep++) {
-        const eStr = String(ep).padStart(2, '0');
-        const fname = `${slug}.S${sStr}E${eStr}.${quality}.mkv`;
-        this.files.push({
-          id: this.nextId.file++,
-          media_item_id: mediaItem.id,
-          drive_id: drive.id,
-          drive_label: drive.label,
-          folder_path: cleanPath,
-          path: `${cleanPath}\\${fname}`,
-          filename: fname,
-          extension: '.mkv',
-          size_bytes: 390 * 1024 * 1024,
-          parsed_season: seasonNum,
-          parsed_episode: ep,
-          parsed_chapter: null,
-          parsed_quality: quality,
-          is_duplicate: false,
-          duplicate_group: null,
-        });
-        filesAdded += 1;
+    if (fs.existsSync(cleanPath)) {
+      try {
+        const st = fs.statSync(cleanPath);
+        if (st.isDirectory()) {
+          const entries = fs.readdirSync(cleanPath, { withFileTypes: true });
+          const forcedSeason = opts.season && Number(opts.season) > 0 ? Number(opts.season) : null;
+          for (const ent of entries) {
+            if (!ent.isFile()) continue;
+            const ext = path.extname(ent.name).toLowerCase();
+            if (!INDEXABLE_MEDIA_EXTS.has(ext)) continue;
+            const fullPath = path.join(cleanPath, ent.name);
+            const fStat = fs.statSync(fullPath);
+            const parsed = parseMediaName(ent.name, true, cleanPath);
+            const epNum = parsed.episode ?? parsed.abs_episode;
+            this.files.push({
+              id: this.nextId.file++,
+              media_item_id: mediaItem.id,
+              drive_id: drive.id,
+              drive_label: drive.label,
+              folder_path: cleanPath,
+              path: fullPath,
+              filename: ent.name,
+              extension: ext,
+              size_bytes: fStat.size,
+              parsed_season: forcedSeason ?? parsed.season ?? (epNum !== null ? 1 : null),
+              parsed_episode: epNum,
+              parsed_chapter: parsed.chapter,
+              parsed_quality: parsed.quality || String(opts.quality || ''),
+              is_duplicate: false,
+              duplicate_group: null,
+            });
+            filesAdded += 1;
+          }
+          drive.scan_status = 'completed';
+          drive.last_scan_at = nowIso();
+        }
+      } catch (err) {
+        this.logActivity(`خواندن پوشه ${cleanPath} با خطا مواجه شد: ${err instanceof Error ? err.message : String(err)}`, 'error', 'folders');
       }
     }
 
-    drive.scan_status = 'completed';
-    drive.last_scan_at = nowIso();
     this.recomputeMediaSummary(mediaItem.id);
     this.recomputeDriveStats();
     this.logActivity(
-      `پوشه جدید اضافه شد: ${cleanPath} (${mediaItem.title_en || mediaItem.title_fa}${filesAdded ? ` · ${filesAdded} قسمت` : ''})`,
+      `پوشه ثبت شد: ${cleanPath} (${mediaItem.title_en || mediaItem.title_fa} · ${filesAdded} فایل واقعی ایندکس شد)`,
       'action',
       'folders',
     );
+    this.save();
 
     const folderInfo = this.listFolders().find((f) => this.normFolderPath(f.folder_path) === key);
     return { folder: folderInfo, media_item: mediaItem, files_added: filesAdded };
@@ -2066,7 +2692,8 @@ export class ArchiveStore {
       }
     }
     this.recomputeDriveStats();
-    this.logActivity(`پوشه از آرشیو حذف شد: ${existing.folder_path} (${removedFilesCount} فایل)`, 'action', 'folders');
+    this.logActivity(`پوشه از آرشیو حذف شد: ${existing.folder_path} (${removedFilesCount} فایل از ایندکس)`, 'action', 'folders');
+    this.save();
     return { removed_folder: existing.folder_path, removed_files: removedFilesCount };
   }
 
@@ -2131,7 +2758,6 @@ export class ArchiveStore {
     const titleFa = String(opts.unified_title_fa || '').trim() || baseMedia?.title_fa || '';
     const mediaType = String(opts.media_type || '').trim() || baseMedia?.media_type || 'anime';
 
-    // Compute per-folder season/offset rules
     let runningMaxEp = 0;
     const folderAdjustments: Array<{
       folder_path: string;
@@ -2180,7 +2806,6 @@ export class ArchiveStore {
       });
     }
 
-    // Build virtual merged files (for both selected folders and any existing files already on baseMedia outside selected folders)
     const targetId = baseMedia?.id ?? -1;
     const mergedFiles: EpisodeFileRow[] = [];
     for (const f of this.files) {
@@ -2212,7 +2837,7 @@ export class ArchiveStore {
           media_type: mediaType,
           poster_path: '',
           primary_folder_path: folderAdjustments[0].folder_path,
-          primary_drive_id: this.drives[0]?.id ?? 1,
+          primary_drive_id: this.drives[0]?.id ?? 0,
           file_count: mergedFiles.length,
           seasons: [],
           qualities: [],
@@ -2281,7 +2906,6 @@ export class ArchiveStore {
       target.updated_at = nowIso();
     }
 
-    // Reassign files & apply episode/season rules
     let updatedFiles = 0;
     for (const f of this.files) {
       const fk = this.normFolderPath(f.folder_path);
@@ -2297,14 +2921,12 @@ export class ArchiveStore {
       updatedFiles += 1;
     }
 
-    // Update customFolders pointing to these paths
     for (const cf of this.customFolders) {
       if (plan.seenKeys.has(this.normFolderPath(cf.folder_path))) {
         cf.media_item_id = target.id;
       }
     }
 
-    // Merge aliases & drop emptied source media items
     for (const srcId of plan.sourceMediaIds) {
       if (srcId === target.id) continue;
       const srcMedia = this.mediaItems.find((m) => m.id === srcId);
@@ -2345,6 +2967,7 @@ export class ArchiveStore {
       'action',
       'folders',
     );
+    this.save();
 
     return {
       target_media: target,
@@ -2367,14 +2990,14 @@ export class ArchiveStore {
     const letterMatch = cleanPath.match(/^([a-zA-Z]):/);
     const lbl = letterMatch
       ? `${letterMatch[1].toUpperCase()}:`
-      : driveLabelHint?.trim() || (cleanPath.startsWith('/') ? 'SYS:' : '');
+      : driveLabelHint?.trim() || path.basename(cleanPath) || 'LOCAL';
     if (lbl) {
       const byLabel = this.drives.find((d) => d.label.toLowerCase() === lbl.toLowerCase());
       if (byLabel) return byLabel;
       const driveRootPath = /^[a-zA-Z]:$/.test(lbl) ? `${lbl}\\` : cleanPath;
       return this.addCustomDrive({ path: driveRootPath, label: lbl, select: true });
     }
-    return this.drives[0] || this.addCustomDrive({ path: 'D:\\', label: 'D:', select: true });
+    return this.drives[0] || this.addCustomDrive({ path: cleanPath, label: lbl, select: true });
   }
 
   importPickedDrive(opts: {
@@ -2417,10 +3040,9 @@ export class ArchiveStore {
     let filesAdded = 0;
     const rawFiles = Array.isArray(opts.files) ? opts.files : [];
     if (rawFiles.length > 0) {
-      // Group files by top-level subfolder inside the picked root if present
       const sep = cleanPath.includes('/') && !cleanPath.includes('\\') ? '/' : '\\';
       const buckets = new Map<string, PickedFileInput[]>();
-      for (const f of rawFiles.slice(0, 1500)) {
+      for (const f of rawFiles) {
         const rel = String(f.relative_path || f.name || '').replace(/\\/g, '/');
         const parts = rel.split('/').filter(Boolean);
         const subFolder =
@@ -2446,6 +3068,7 @@ export class ArchiveStore {
       drive.last_scan_at = nowIso();
     }
     this.recomputeDriveStats();
+    this.save();
     return { drive, created, files_added: filesAdded };
   }
 
@@ -2466,12 +3089,15 @@ export class ArchiveStore {
   }) {
     let rawPath = String(opts.folder_path || '').trim();
     if (!rawPath && opts.folder_name) {
-      const baseDrive =
-        opts.drive_id
-          ? this.drives.find((d) => d.id === Number(opts.drive_id))?.label || 'D:'
-          : opts.drive_label?.trim() || 'D:';
-      const prefix = /^[a-zA-Z]:$/.test(baseDrive) ? `${baseDrive}\\` : `${baseDrive.replace(/[\\/]+$/, '')}/`;
-      rawPath = `${prefix}${opts.folder_name.trim()}`;
+      const baseDrive = opts.drive_id
+        ? this.drives.find((d) => d.id === Number(opts.drive_id))?.label || ''
+        : opts.drive_label?.trim() || '';
+      if (baseDrive) {
+        const prefix = /^[a-zA-Z]:$/.test(baseDrive) ? `${baseDrive}\\` : `${baseDrive.replace(/[\\/]+$/, '')}/`;
+        rawPath = `${prefix}${opts.folder_name.trim()}`;
+      } else {
+        rawPath = opts.folder_name.trim();
+      }
     }
     if (!rawPath) throw new Error('مسیر پوشه الزامی است.');
 
@@ -2563,21 +3189,20 @@ export class ArchiveStore {
     const forcedSeason = opts.season && Number(opts.season) > 0 ? Number(opts.season) : null;
     let filesAdded = 0;
 
-    for (const pf of incomingFiles.slice(0, 1500)) {
+    for (const pf of incomingFiles) {
       const fname = String(pf.name || '').trim();
       if (!fname) continue;
-      const dotIdx = fname.lastIndexOf('.');
-      const ext = dotIdx >= 0 ? fname.slice(dotIdx).toLowerCase() : '';
+      const ext = path.extname(fname).toLowerCase();
       if (ext && !INDEXABLE_MEDIA_EXTS.has(ext)) continue;
       if (existingFileNames.has(fname.toLowerCase())) continue;
 
       const parsed = parseMediaName(fname, true, cleanPath);
       const epNum = parsed.episode ?? parsed.abs_episode;
-      const seasonNum =
-        forcedSeason ?? parsed.season ?? (epNum !== null ? 1 : null);
-      const sizeBytes = Number.isFinite(Number(pf.size_bytes)) && Number(pf.size_bytes) > 0
-        ? Math.round(Number(pf.size_bytes))
-        : 320 * 1024 * 1024;
+      const seasonNum = forcedSeason ?? parsed.season ?? (epNum !== null ? 1 : null);
+      const sizeBytes =
+        Number.isFinite(Number(pf.size_bytes)) && Number(pf.size_bytes) >= 0
+          ? Math.round(Number(pf.size_bytes))
+          : 0;
       const fullPath = cleanPath.endsWith(sep) ? `${cleanPath}${fname}` : `${cleanPath}${sep}${fname}`;
 
       this.files.push({
@@ -2588,7 +3213,7 @@ export class ArchiveStore {
         folder_path: cleanPath,
         path: fullPath,
         filename: fname,
-        extension: ext || '.mkv',
+        extension: ext,
         size_bytes: sizeBytes,
         parsed_season: seasonNum,
         parsed_episode: epNum,
@@ -2601,8 +3226,10 @@ export class ArchiveStore {
       filesAdded += 1;
     }
 
-    drive.scan_status = 'completed';
-    drive.last_scan_at = nowIso();
+    if (filesAdded > 0) {
+      drive.scan_status = 'completed';
+      drive.last_scan_at = nowIso();
+    }
     this.recomputeMediaSummary(mediaItem.id);
     this.recomputeDriveStats();
 
@@ -2615,6 +3242,7 @@ export class ArchiveStore {
       'action',
       'folders',
     );
+    this.save();
 
     return {
       folder: folderInfo,
@@ -2625,4 +3253,3 @@ export class ArchiveStore {
     };
   }
 }
-

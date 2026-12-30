@@ -31,8 +31,8 @@ export const MEDIA_TYPES: Array<[string, string]> = [
 
 export const DEFAULT_SETTINGS: Record<string, string> = {
   read_only_mode: 'true',
-  default_drive: 'D:\\',
-  incoming_folder: 'D:\\Downloads\\NewMedia',
+  default_drive: '',
+  incoming_folder: '',
   folder_template: '{english_title} - {persian_title} ({year})',
   folder_template_no_fa: '{english_title} ({year})',
   folder_template_no_year: '{english_title} - {persian_title}',

@@ -132,14 +132,7 @@
               </div>
               <button class="btn btn-primary" id="autoScanSubmitBtn" data-i18n="autoscan_submit">اسکن و اجرای خودکار</button>
             </div>
-            <div class="chip-row" id="autoScanChipsRow">
-              <button class="chip autoscan-chip" data-q="D:">درایو <bdi dir="ltr">D:</bdi></button>
-              <button class="chip autoscan-chip" data-q="E:">درایو <bdi dir="ltr">E:</bdi></button>
-              <button class="chip autoscan-chip" data-q="F:">درایو <bdi dir="ltr">F:</bdi></button>
-              <button class="chip autoscan-chip" data-q="مرتد جاودانه">مرتد جاودانه</button>
-              <button class="chip autoscan-chip" data-q="شکارچی شیطان">شکارچی شیطان</button>
-              <button class="chip autoscan-chip" data-q="Solo Leveling">Solo Leveling</button>
-            </div>
+            <div class="chip-row" id="autoScanChipsRow"></div>
             <div id="autoScanResultBox" style="display:none;" class="auto-scan-results"></div>
           </div>
 
@@ -257,7 +250,6 @@
               <div class="btn-row">
                 <button type="button" class="btn btn-primary" id="drivesPickThisPcBtn" data-i18n="drives_pick_this_pc">📂 باز کردن This PC (درایو / پوشه)</button>
                 <button class="btn" id="refreshDrivesBtn" data-i18n="refresh">به‌روزرسانی</button>
-                <button class="btn" id="restoreDrivesBtn" data-i18n="restore_defaults">بازگردانی پیش‌فرض</button>
                 <button class="btn" id="selectAllDrivesBtn" data-i18n="select_all">انتخاب همه</button>
                 <button class="btn" id="deselectAllDrivesBtn" data-i18n="deselect_all">لغو انتخاب همه</button>
                 <button class="btn btn-primary" id="scanSelectedDrivesBtn" data-i18n="quick_scan_btn">اسکن درایوهای انتخاب‌شده</button>
@@ -616,11 +608,22 @@
               <div class="btn-row">
                 <button class="btn" id="orgRunPreviewBtn">اجرای پیش‌نمایش</button>
                 <button class="btn btn-primary" id="orgApplyBtn" disabled>اعمال موارد انتخاب‌شده (با تأیید من)</button>
+                <button class="btn" id="orgUndoBtn" disabled>برگرداندن آخرین انتقال (Undo)</button>
               </div>
             </div>
             <div id="organizerTableWrap">
               <div class="empty-state">هنوز پیش‌نمایشی تولید نشده است. از بخش مدیریت فایل‌های جدید مسیر پوشه دانلودها را بررسی کنید.</div>
             </div>
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">تاریخچه انتقال‌ها و برگرداندن (Undo)</h2>
+                <p class="panel-desc">هر انتقال تأیید‌شده اینجا ثبت می‌شود تا بدون حذف یا بازنویسی بتوانید فایل‌ها را به مسیر اصلی برگردانید.</p>
+              </div>
+              <button type="button" class="btn btn-sm" id="orgRefreshHistoryBtn">به‌روزرسانی تاریخچه</button>
+            </div>
+            <div id="organizerHistoryWrap"><div class="empty-state">هنوز انتقالی انجام نشده است.</div></div>
           </div>
         </section>
 
@@ -897,7 +900,7 @@
               <button type="button" class="btn btn-danger" id="tgClearCredsBtn" data-i18n="settings_tg_clear">پاک کردن اطلاعات تلگرام</button>
             </div>
             <div class="alert" id="tgStatusInfoBox" style="font-size:12px;">
-              برای دانلود و ورود واقعی (MTProto)، همین برنامه را با Python روی سیستم محلی اجرا کنید؛ در محیط وب اطلاعات فقط در حافظه نشست برای بررسی و آماده‌سازی نگهداری می‌شوند.
+              جست‌وجو و دانلود زنده تلگرام (MTProto/Telethon) در این نسخه Node.js پشتیبانی نمی‌شود و غیرفعال است. مدیریت فهرست کانال‌ها واقعی است و <code>api_hash</code> فقط در حافظه نشست جاری نگهداری می‌شود (هرگز در دیسک، لاگ یا فایل پشتیبان ذخیره نمی‌شود).
             </div>
           </div>
 

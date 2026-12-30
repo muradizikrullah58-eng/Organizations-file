@@ -4,9 +4,11 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
-$Version = "1.1.0"
+$PkgJson = Get-Content (Join-Path $Root "package.json") -Raw | ConvertFrom-Json
+$Version = if ($PkgJson.version) { $PkgJson.version } else { "1.1.0" }
+$Timestamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddHHmmss")
 
-Write-Host "==> 1/6 Bundling Node server..." -ForegroundColor Cyan
+Write-Host "==> 1/6 Bundling Node server (v$Version)..." -ForegroundColor Cyan
 npm run build:bundle
 if ($LASTEXITCODE -ne 0) { throw "npm run build:bundle failed with exit code $LASTEXITCODE" }
 
@@ -38,17 +40,17 @@ if (-not $HasIcon -and (Test-Path $SourcePng)) {
 
     $fs = [System.IO.File]::Create($IconPath)
     $bw = New-Object System.IO.BinaryWriter($fs)
-    $bw.Write([uint16]0)        # Reserved
-    $bw.Write([uint16]1)        # Type: ICO
-    $bw.Write([uint16]1)        # Count: 1 image
-    $bw.Write([byte]0)          # Width (0 = 256px)
-    $bw.Write([byte]0)          # Height (0 = 256px)
-    $bw.Write([byte]0)          # Color count
-    $bw.Write([byte]0)          # Reserved
-    $bw.Write([uint16]1)        # Planes
-    $bw.Write([uint16]32)       # Bit count
+    $bw.Write([uint16]0)
+    $bw.Write([uint16]1)
+    $bw.Write([uint16]1)
+    $bw.Write([byte]0)
+    $bw.Write([byte]0)
+    $bw.Write([byte]0)
+    $bw.Write([byte]0)
+    $bw.Write([uint16]1)
+    $bw.Write([uint16]32)
     $bw.Write([uint32]$pngBytes.Length)
-    $bw.Write([uint32]22)       # Offset to image data (6 + 16)
+    $bw.Write([uint32]22)
     $bw.Write($pngBytes)
     $bw.Close()
     $fs.Close()
@@ -81,7 +83,13 @@ foreach ($doc in @("LICENSE", "README.md", "GUIDE_FA.md", "CHANGELOG.md")) {
 title Smart Media Archive Manager (Portable)
 cd /d "%~dp0"
 set SMAM_ROOT=%~dp0
+set HOST=127.0.0.1
 "%~dp0node.exe" "%~dp0desktop_launcher.cjs"
+if %errorlevel% neq 0 (
+  echo [ERROR] Launcher exited with code %errorlevel%. Check %%LOCALAPPDATA%%\SmartMediaArchiveManager\logs\launcher.log
+  pause
+  exit /b %errorlevel%
+)
 "@ | Out-File -Encoding ascii (Join-Path $PortableDir "Start-Portable.bat")
 
 @"
@@ -89,8 +97,153 @@ set SMAM_ROOT=%~dp0
 title Smart Media Archive Manager (Browser)
 cd /d "%~dp0"
 set SMAM_ROOT=%~dp0
+set HOST=127.0.0.1
 "%~dp0node.exe" "%~dp0desktop_launcher.cjs" --browser
+if %errorlevel% neq 0 (
+  echo [ERROR] Launcher exited with code %errorlevel%. Check %%LOCALAPPDATA%%\SmartMediaArchiveManager\logs\launcher.log
+  pause
+  exit /b %errorlevel%
+)
 "@ | Out-File -Encoding ascii (Join-Path $PortableDir "Start-Browser.bat")
+
+function New-LauncherSource {
+  param([string]$CacheFolderName)
+  return @"
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Reflection;
+using System.Windows.Forms;
+
+class Program {
+  static string GetLogFile() {
+    string dir = Path.Combine(
+      Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+      "SmartMediaArchiveManager",
+      "logs"
+    );
+    Directory.CreateDirectory(dir);
+    return Path.Combine(dir, "exe-launcher.log");
+  }
+
+  static void WriteLog(string level, string message) {
+    try {
+      string line = "[" + DateTime.UtcNow.ToString("o") + "] [" + level + "] " + message.Replace("\r", " ").Replace("\n", " | ") + Environment.NewLine;
+      File.AppendAllText(GetLogFile(), line);
+    } catch { }
+  }
+
+  static void ShowFatal(string message) {
+    WriteLog("ERROR", message);
+    string logPath = "";
+    try { logPath = GetLogFile(); } catch { }
+    try {
+      MessageBox.Show(
+        message + (string.IsNullOrEmpty(logPath) ? "" : ("\n\nLog file:\n" + logPath)),
+        "Smart Media Archive Manager - Error",
+        MessageBoxButtons.OK,
+        MessageBoxIcon.Error
+      );
+    } catch { }
+  }
+
+  [STAThread]
+  static void Main(string[] args) {
+    try {
+      string exeDir = AppDomain.CurrentDomain.BaseDirectory;
+      string localNode = Path.Combine(exeDir, "node.exe");
+      string localLauncher = Path.Combine(exeDir, "desktop_launcher.cjs");
+      string rootDir = exeDir;
+
+      if (!File.Exists(localNode)) {
+        // Unique per-build cache folder so new EXE builds NEVER reuse stale runtime caches
+        string cacheDir = Path.Combine(
+          Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+          "SmartMediaArchiveManager",
+          "$CacheFolderName"
+        );
+        string cachedNode = Path.Combine(cacheDir, "node.exe");
+
+        if (!File.Exists(cachedNode)) {
+          WriteLog("INFO", "Extracting runtime payload to " + cacheDir);
+          string tempZip = Path.Combine(Path.GetTempPath(), "smam-runtime-" + Guid.NewGuid().ToString("N") + ".zip");
+          bool extracted = false;
+
+          try {
+            using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("SmartMediaArchiveManager.payload.zip")) {
+              if (resStream != null) {
+                using (FileStream fs = File.Create(tempZip)) {
+                  resStream.CopyTo(fs);
+                }
+                if (Directory.Exists(cacheDir)) Directory.Delete(cacheDir, true);
+                Directory.CreateDirectory(cacheDir);
+                ZipFile.ExtractToDirectory(tempZip, cacheDir);
+                extracted = File.Exists(cachedNode);
+              }
+            }
+          } finally {
+            if (File.Exists(tempZip)) {
+              try { File.Delete(tempZip); } catch { }
+            }
+          }
+
+          if (!extracted) {
+            string externalZip = Path.Combine(exeDir, "SmartMediaArchiveManager-Portable-win64.zip");
+            if (File.Exists(externalZip)) {
+              WriteLog("INFO", "Extracting external portable zip to " + cacheDir);
+              if (Directory.Exists(cacheDir)) Directory.Delete(cacheDir, true);
+              Directory.CreateDirectory(cacheDir);
+              ZipFile.ExtractToDirectory(externalZip, cacheDir);
+            }
+          }
+        }
+
+        if (File.Exists(cachedNode)) {
+          rootDir = cacheDir;
+          localNode = cachedNode;
+          localLauncher = Path.Combine(cacheDir, "desktop_launcher.cjs");
+        } else {
+          throw new FileNotFoundException("Runtime node.exe could not be extracted or located.");
+        }
+      }
+
+      if (!File.Exists(localLauncher)) {
+        throw new FileNotFoundException("Launcher script not found: " + localLauncher);
+      }
+
+      WriteLog("INFO", "Starting node launcher from " + rootDir);
+      var psi = new ProcessStartInfo {
+        FileName = localNode,
+        Arguments = "\"" + localLauncher + "\"" + (args.Length > 0 ? " " + string.Join(" ", args) : ""),
+        WorkingDirectory = rootDir,
+        UseShellExecute = false,
+        CreateNoWindow = true,
+        RedirectStandardError = true
+      };
+      psi.EnvironmentVariables["SMAM_ROOT"] = rootDir;
+      psi.EnvironmentVariables["HOST"] = "127.0.0.1";
+
+      Process proc = Process.Start(psi);
+      if (proc == null) {
+        throw new InvalidOperationException("Failed to start Node.js process.");
+      }
+
+      // Briefly monitor startup so immediate crashes are logged and shown to the user
+      if (proc.WaitForExit(1500)) {
+        string stderr = "";
+        try { stderr = proc.StandardError.ReadToEnd(); } catch { }
+        if (proc.ExitCode != 0) {
+          ShowFatal("Smart Media Archive Manager stopped unexpectedly (exit code " + proc.ExitCode + ").\n" + stderr);
+        }
+      }
+    } catch (Exception ex) {
+      ShowFatal("Failed to launch Smart Media Archive Manager:\n" + ex.Message + "\n" + ex.StackTrace);
+    }
+  }
+}
+"@
+}
 
 Write-Host "==> 3/6 Building Portable Stub Launcher EXE..." -ForegroundColor Cyan
 $Csc = Get-ChildItem "C:\Windows\Microsoft.NET\Framework64\v4*\csc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -101,90 +254,15 @@ if (-not $Csc) {
   throw "Could not locate .NET Framework csc.exe required to build Windows .exe binaries."
 }
 
-$CsSource = @"
-using System;
-using System.Diagnostics;
-using System.IO;
-using System.IO.Compression;
-using System.Reflection;
-
-class Program {
-  static void Main(string[] args) {
-    string exeDir = AppDomain.CurrentDomain.BaseDirectory;
-    string localNode = Path.Combine(exeDir, "node.exe");
-    string localLauncher = Path.Combine(exeDir, "desktop_launcher.cjs");
-    string rootDir = exeDir;
-
-    if (!File.Exists(localNode)) {
-      string cacheDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "SmartMediaArchiveManager",
-        "runtime-$Version"
-      );
-      string cachedNode = Path.Combine(cacheDir, "node.exe");
-
-      if (!File.Exists(cachedNode)) {
-        string tempZip = Path.Combine(Path.GetTempPath(), "smam-runtime-" + Guid.NewGuid().ToString("N") + ".zip");
-        bool extracted = false;
-
-        try {
-          using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("SmartMediaArchiveManager.payload.zip")) {
-            if (resStream != null) {
-              using (FileStream fs = File.Create(tempZip)) {
-                resStream.CopyTo(fs);
-              }
-              if (Directory.Exists(cacheDir)) Directory.Delete(cacheDir, true);
-              Directory.CreateDirectory(cacheDir);
-              ZipFile.ExtractToDirectory(tempZip, cacheDir);
-              extracted = File.Exists(cachedNode);
-            }
-          }
-        } finally {
-          if (File.Exists(tempZip)) File.Delete(tempZip);
-        }
-
-        if (!extracted) {
-          string externalZip = Path.Combine(exeDir, "SmartMediaArchiveManager-Portable-win64.zip");
-          if (File.Exists(externalZip)) {
-            if (Directory.Exists(cacheDir)) Directory.Delete(cacheDir, true);
-            Directory.CreateDirectory(cacheDir);
-            ZipFile.ExtractToDirectory(externalZip, cacheDir);
-          }
-        }
-      }
-
-      if (File.Exists(cachedNode)) {
-        rootDir = cacheDir;
-        localNode = cachedNode;
-        localLauncher = Path.Combine(cacheDir, "desktop_launcher.cjs");
-      } else {
-        localNode = "node";
-        localLauncher = Path.Combine(exeDir, "desktop_launcher.cjs");
-      }
-    }
-
-    var psi = new ProcessStartInfo {
-      FileName = localNode,
-      Arguments = "\"" + localLauncher + "\"" + (args.Length > 0 ? " " + string.Join(" ", args) : ""),
-      WorkingDirectory = rootDir,
-      UseShellExecute = false,
-      CreateNoWindow = true
-    };
-    psi.EnvironmentVariables["SMAM_ROOT"] = rootDir;
-    Process.Start(psi);
-  }
-}
-"@
-
-$CsPath = Join-Path $StandaloneDir "Launcher.cs"
-$CsSource | Out-File -Encoding utf8 $CsPath
-
 $IconArg = @()
 if ($HasIcon) { $IconArg = @("/win32icon:$IconPath") }
+$CscRefs = @("/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll", "/r:System.Windows.Forms.dll")
 
-# Build light launcher inside Portable directory (no embedded payload zip needed because files live beside it)
+$PortableCsPath = Join-Path $StandaloneDir "Launcher-Portable.cs"
+(New-LauncherSource -CacheFolderName "runtime-$Version-portable-$Timestamp") | Out-File -Encoding utf8 $PortableCsPath
+
 $PortableExe = Join-Path $PortableDir "SmartMediaArchiveManager.exe"
-& $Csc.FullName /nologo /target:winexe /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll @IconArg /out:$PortableExe $CsPath
+& $Csc.FullName /nologo /target:winexe @CscRefs @IconArg /out:$PortableExe $PortableCsPath
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $PortableExe)) {
   throw "Failed to compile Portable launcher EXE."
 }
@@ -197,10 +275,16 @@ if (-not (Test-Path $PortableZip)) {
   throw "Failed to create $PortableZip"
 }
 
-Write-Host "==> 5/6 Building True Standalone Single-File EXE..." -ForegroundColor Cyan
+Write-Host "==> 5/6 Building True Standalone Single-File EXE (unique build cache ID)..." -ForegroundColor Cyan
+$ZipHash = (Get-FileHash -Path $PortableZip -Algorithm SHA256).Hash.Substring(0, 12).ToLower()
+$BuildId = "$Version-$Timestamp-$ZipHash"
+$StandaloneCsPath = Join-Path $StandaloneDir "Launcher-Standalone.cs"
+(New-LauncherSource -CacheFolderName "runtime-$BuildId") | Out-File -Encoding utf8 $StandaloneCsPath
+Write-Host "    Cache folder for this build: runtime-$BuildId" -ForegroundColor DarkGray
+
 $StandaloneExe = Join-Path $ReleaseDir "SmartMediaArchiveManager.exe"
 if (Test-Path $StandaloneExe) { Remove-Item -Force $StandaloneExe }
-& $Csc.FullName /nologo /target:winexe /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll @IconArg /resource:"$PortableZip,SmartMediaArchiveManager.payload.zip" /out:$StandaloneExe $CsPath
+& $Csc.FullName /nologo /target:winexe @CscRefs @IconArg /resource:"$PortableZip,SmartMediaArchiveManager.payload.zip" /out:$StandaloneExe $StandaloneCsPath
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $StandaloneExe)) {
   throw "Failed to compile Standalone Single-File EXE."
 }
