@@ -360,7 +360,8 @@ app.get('/api/scan/status', (_req: Request, res: Response) => {
 app.get('/api/search', (req: Request, res: Response) => {
   const q = String(req.query.q || '');
   const mediaType = String(req.query.media_type || '');
-  const driveId = req.query.drive_id ? Number(req.query.drive_id) : null;
+  const rawDriveId = Number(req.query.drive_id);
+  const driveId = Number.isFinite(rawDriveId) && rawDriveId > 0 ? rawDriveId : null;
   const limit = req.query.limit ? Number(req.query.limit) : 50;
   res.json(store.search(q, { mediaType, driveId, limit }));
 });
@@ -379,10 +380,14 @@ app.get('/api/media', (req: Request, res: Response) => {
 
   const enriched = items
     .slice(0, limit)
-    .map((m) => ({
-      ...m,
-      drive_label: store.drives.find((d) => d.id === m.primary_drive_id)?.label || '',
-    }));
+    .map((m) => {
+      const hasPoster = Boolean(m.poster_path || store.getPosterBlob(m.id) || store.posterUrls.get(m.id));
+      return {
+        ...m,
+        poster_api_url: hasPoster ? `/api/media/${m.id}/poster-image` : null,
+        drive_label: store.drives.find((d) => d.id === m.primary_drive_id)?.label || '',
+      };
+    });
   res.json({ items: enriched, total: enriched.length });
 });
 
@@ -722,7 +727,8 @@ app.get('/api/logs', (req: Request, res: Response) => {
 });
 
 app.get('/api/errors', (req: Request, res: Response) => {
-  const driveId = req.query.drive_id ? Number(req.query.drive_id) : null;
+  const rawDriveId = Number(req.query.drive_id);
+  const driveId = Number.isFinite(rawDriveId) && rawDriveId > 0 ? rawDriveId : null;
   const limit = Math.min(500, Math.max(1, Number(req.query.limit || 200)));
   const errors = driveId !== null ? store.errors.filter((e) => e.drive_id === driveId) : store.errors;
   res.json({ errors: errors.slice(0, limit) });

@@ -616,19 +616,35 @@
 
         ${isAll ? `
           <div class="drive-card-actions">
-            <button type="button" class="btn btn-primary btn-sm" data-card-action="scan-all">${tr('اسکن همه', 'Scan All')}</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-card-action="pause-scan">${tr('توقف', 'Pause')}</button>
+            <button type="button" class="btn btn-primary btn-sm" data-card-action="scan-all">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><polygon points="10 8 16 12 10 16 10 8"></polygon></svg>
+              <span>${tr('اسکن همه', 'Scan All')}</span>
+            </button>
+            ${(effectiveStatus === 'scanning' || effectiveStatus === 'running')
+              ? `<button type="button" class="btn btn-secondary btn-sm" data-card-action="pause-scan">${tr('توقف', 'Pause')}</button>`
+              : ''}
           </div>
         ` : `
           <div class="drive-card-actions">
-            <button type="button" class="btn btn-primary btn-sm" data-card-action="open-page" data-drive-slug="${esc(slug)}">${tr('باز کردن صفحه', 'Open Page')}</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-card-action="scan" data-drive-id="${card.id}">${tr('اسکن', 'Scan')}</button>
+            <button type="button" class="btn btn-primary btn-sm" data-card-action="open-page" data-drive-slug="${esc(slug)}">
+              <span>${tr('باز کردن صفحه', 'Open Page')}</span>
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" data-card-action="scan" data-drive-id="${card.id}" title="${tr('اسکن درایو', 'Scan Drive')}">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"></path><path d="M21 3v5h-5"></path></svg>
+              <span>${tr('اسکن', 'Scan')}</span>
+            </button>
             ${card.paused_session_id
               ? `<button type="button" class="btn btn-secondary btn-sm" data-card-action="resume" data-session-id="${card.paused_session_id}">${tr('ادامه', 'Resume')}</button>`
-              : `<button type="button" class="btn btn-secondary btn-sm" data-card-action="pause-scan">${tr('توقف', 'Pause')}</button>`
+              : ((effectiveStatus === 'scanning' || effectiveStatus === 'running')
+                ? `<button type="button" class="btn btn-secondary btn-sm" data-card-action="pause-scan">${tr('توقف', 'Pause')}</button>`
+                : '')
             }
-            <button type="button" class="btn btn-secondary btn-sm" data-card-action="toggle-airing" data-drive-id="${card.id}" data-airing="${card.is_airing ? '1' : '0'}">${card.is_airing ? tr('عادی', 'Unmark') : tr('درحال پخش', 'Airing')}</button>
-            <button type="button" class="btn btn-danger btn-sm" data-card-action="remove" data-drive-id="${card.id}">${tr('حذف', 'Remove')}</button>
+            <button type="button" class="btn-icon-sq ${card.is_airing ? 'is-active' : ''}" data-card-action="toggle-airing" data-drive-id="${card.id}" data-airing="${card.is_airing ? '1' : '0'}" title="${card.is_airing ? tr('برداشتن برچسب درحال پخش', 'Unmark Airing') : tr('علامت‌گذاری درحال پخش', 'Mark Airing')}" aria-label="${card.is_airing ? tr('عادی', 'Unmark Airing') : tr('درحال پخش', 'Mark Airing')}">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v4"></path><circle cx="12" cy="12" r="3"></circle><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"></path></svg>
+            </button>
+            <button type="button" class="btn-icon-sq is-danger" data-card-action="remove" data-drive-id="${card.id}" title="${tr('حذف از فهرست برنامه', 'Remove from list')}" aria-label="${tr('حذف', 'Remove')}">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>
+            </button>
           </div>
         `}
       </article>
@@ -1151,20 +1167,31 @@
     return `
       <div class="table-wrap">
         <table class="data-table">
-          <thead><tr><th>${tr('نام اثر', 'Title')}</th><th>${tr('نوع', 'Type')}</th><th>${tr('سال', 'Year')}</th><th>${tr('فایل‌ها', 'Files')}</th><th>${tr('وضعیت', 'Status')}</th></tr></thead>
+          <thead><tr><th>${tr('پوستر', 'Poster')}</th><th>${tr('نام اثر', 'Title')}</th><th>${tr('نوع', 'Type')}</th><th>${tr('سال', 'Year')}</th><th>${tr('فایل‌ها', 'Files')}</th><th>${tr('وضعیت', 'Status')}</th></tr></thead>
           <tbody>
-            ${items.map((m) => `
-              <tr class="clickable-row" data-media-id="${m.id}">
-                <td><strong>${esc(m.title_en || m.title_fa || tr('بدون نام', 'Untitled'))}</strong>${m.title_fa && m.title_en ? `<div class="drive-card-meta">${esc(m.title_fa)}</div>` : ''}</td>
-                <td>${esc(mediaTypeLabel(m.media_type))}</td>
-                <td class="tabular ltr-iso">${m.year || '—'}</td>
-                <td class="tabular">${m.file_count || 0}</td>
-                <td>
-                  ${m.completeness_status === 'incomplete' ? `<span class="status-badge badge-err"><span class="status-dot"></span>${tr('ناقص', 'Missing')}</span>` : `<span class="status-badge badge-ok"><span class="status-dot"></span>${tr('کامل', 'Complete')}</span>`}
-                  ${m.has_duplicates ? ` <span class="status-badge badge-dup"><span class="status-dot"></span>${tr('تکراری', 'Dup')}</span>` : ''}
-                </td>
-              </tr>
-            `).join('')}
+            ${items.map((m) => {
+              const title = m.title_en || m.title_fa || tr('بدون نام', 'Untitled');
+              const imgUrl = m.poster_api_url || (m.poster_path ? `/api/media/${m.id}/poster-image` : '');
+              return `
+                <tr class="clickable-row" data-media-id="${m.id}">
+                  <td style="width:60px;">
+                    <div class="palette-thumb" style="width:36px;height:52px;">
+                      ${imgUrl
+                        ? `<img src="${esc(imgUrl)}" alt="${esc(title)}" loading="lazy" onerror="this.parentElement.innerHTML=this.dataset.fallback;" data-fallback="${esc(buildPaletteThumbFallback(m))}" />`
+                        : buildPaletteThumbFallback(m)}
+                    </div>
+                  </td>
+                  <td><strong>${esc(title)}</strong>${m.title_fa && m.title_en ? `<div class="drive-card-meta">${esc(m.title_fa)}</div>` : ''}</td>
+                  <td>${esc(mediaTypeLabel(m.media_type))}</td>
+                  <td class="tabular ltr-iso">${m.year || '—'}</td>
+                  <td class="tabular">${m.file_count || 0}</td>
+                  <td>
+                    ${m.completeness_status === 'incomplete' ? `<span class="status-badge badge-err"><span class="status-dot"></span>${tr('ناقص', 'Missing')}</span>` : `<span class="status-badge badge-ok"><span class="status-dot"></span>${tr('کامل', 'Complete')}</span>`}
+                    ${m.has_duplicates ? ` <span class="status-badge badge-dup"><span class="status-dot"></span>${tr('تکراری', 'Dup')}</span>` : ''}
+                  </td>
+                </tr>
+              `;
+            }).join('')}
           </tbody>
         </table>
       </div>
@@ -1805,9 +1832,36 @@
   }
 
   // ===== CTRL+K COMMAND PALETTE (Works + Pages + Actions) =====
+  function populatePaletteDriveSelect() {
+    const sel = $('paletteDriveSelect');
+    if (!sel) return;
+    const prev = sel.value;
+    sel.innerHTML = `<option value="0">${tr('همهٔ درایوها', 'All Drives')}</option>` +
+      STATE.drives.map((d) => {
+        const label = d.display_name || d.label || `#${d.id}`;
+        const suffix = d.is_online === false ? ` (${tr('آفلاین', 'Offline')})` : '';
+        return `<option value="${d.id}">${esc(label)}${esc(suffix)}</option>`;
+      }).join('');
+    if (prev && (prev === '0' || STATE.drives.some((d) => String(d.id) === prev))) {
+      sel.value = prev;
+    } else if (STATE.activeDriveId > 0 && STATE.drives.some((d) => d.id === STATE.activeDriveId)) {
+      sel.value = String(STATE.activeDriveId);
+    } else {
+      sel.value = '0';
+    }
+  }
+
+  function buildPaletteThumbFallback(m) {
+    const label = m.title_en || m.title_fa || '?';
+    const initial = label.trim().slice(0, 2).toUpperCase();
+    const grad = getCoverGradient(m);
+    return `<div class="palette-thumb-gen ltr-iso" style="background:${grad};">${esc(initial)}</div>`;
+  }
+
   function openSearchPalette() {
     const bd = $('searchPaletteBackdrop');
     if (!bd) return;
+    populatePaletteDriveSelect();
     bd.classList.add('open');
     const inp = $('paletteSearchInput');
     if (inp) {
@@ -1825,9 +1879,11 @@
     const box = $('paletteResults');
     if (!box) return;
     const ql = String(query || '').trim().toLowerCase();
+    const driveId = Number($('paletteDriveSelect')?.value || 0);
 
     const pages = [
       { view: 'dashboard', title: tr('داشبورد', 'Dashboard'), sub: tr('نمای کلی، فضا و آثار تازه', 'Overview, disk space & recent') },
+      { view: 'this-pc', title: tr('این رایانه (This PC)', 'This PC'), sub: tr('انتخاب درایوهای واقعی سیستم', 'Real system drives') },
       { view: 'archive', title: tr('آرشیو و کتابخانه', 'Archive & Library'), sub: tr('دیوار پوستر و فهرست آثار', 'Poster wall & list view') },
       { view: 'incoming', title: tr('فایل‌های جدید (مرتب‌سازی)', 'New Files (Organizer)'), sub: tr('مقایسه قبل/بعد و انتقال امن', 'Before/After & safe move') },
       { view: 'telegram', title: tr('تلگرام', 'Telegram'), sub: tr('اتصال کانال‌ها و صف دانلود', 'Channels & download queue') },
@@ -1846,8 +1902,8 @@
     let mediaList = [];
     try {
       const url = query
-        ? `/api/search?q=${encodeURIComponent(query)}&limit=10`
-        : '/api/posters/recent?drive_id=0&limit=6';
+        ? `/api/search?q=${encodeURIComponent(query)}${driveId > 0 ? `&drive_id=${driveId}` : ''}&limit=12`
+        : `/api/posters/recent?drive_id=${driveId}&limit=8`;
       const data = await api(url);
       mediaList = data.results || data.items || [];
     } catch {
@@ -1858,16 +1914,39 @@
     if (mediaList.length) {
       sections.push(`
         <div class="palette-group-label">${tr('آثار آرشیو', 'WORKS')}</div>
-        ${mediaList.map((m) => `
-          <button type="button" class="palette-item" data-palette-id="${m.id}">
-            <div style="min-width:0;">
-              <div class="palette-item-title">${esc(m.title_en || m.title_fa || tr('بدون نام', 'Untitled'))}${m.title_fa && m.title_en ? ` — ${esc(m.title_fa)}` : ''}</div>
-              <div class="palette-item-sub">${esc(mediaTypeLabel(m.media_type))} · ${m.year || '—'} · ${m.file_count || 0} ${tr('فایل', 'files')}</div>
-            </div>
-            <span class="status-badge badge-neutral">${tr('نمایش', 'Open')}</span>
-          </button>
-        `).join('')}
+        ${mediaList.map((m) => {
+          const title = m.title_en || m.title_fa || tr('بدون نام', 'Untitled');
+          const fullTitle = m.title_fa && m.title_en ? `${m.title_en} — ${m.title_fa}` : title;
+          const imgUrl = m.poster_api_url || (m.poster_path ? `/api/media/${m.id}/poster-image` : '');
+          const driveLabels = Array.isArray(m.locations) && m.locations.length
+            ? [...new Set(m.locations.map((l) => l.drive_label).filter(Boolean))].join(', ')
+            : (m.drive_label || '');
+          const metaParts = [
+            mediaTypeLabel(m.media_type),
+            m.year || '—',
+            `${m.file_count || 0} ${tr('فایل', 'files')}`,
+          ];
+          if (driveLabels) metaParts.push(driveLabels);
+          return `
+            <button type="button" class="palette-item" data-palette-id="${m.id}">
+              <div class="palette-item-main">
+                <div class="palette-thumb">
+                  ${imgUrl
+                    ? `<img src="${esc(imgUrl)}" alt="${esc(title)}" loading="lazy" onerror="this.parentElement.innerHTML=this.dataset.fallback;" data-fallback="${esc(buildPaletteThumbFallback(m))}" />`
+                    : buildPaletteThumbFallback(m)}
+                </div>
+                <div style="min-width:0;flex:1;">
+                  <div class="palette-item-title">${esc(fullTitle)}</div>
+                  <div class="palette-item-sub">${esc(metaParts.join(' · '))}</div>
+                </div>
+              </div>
+              <span class="status-badge badge-neutral">${tr('نمایش', 'Open')}</span>
+            </button>
+          `;
+        }).join('')}
       `);
+    } else if (query) {
+      sections.push(`<div class="palette-empty">${tr('اثری با این جست‌وجو در درایو انتخاب‌شده پیدا نشد.', 'No matching works found in the selected drive.')}</div>`);
     }
     if (pages.length) {
       sections.push(`
@@ -1977,6 +2056,21 @@
       clearTimeout(STATE.paletteTimer);
       const q = e.target.value.trim();
       STATE.paletteTimer = setTimeout(() => runPaletteSearch(q), 180);
+    });
+    $('paletteSearchInput')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        clearTimeout(STATE.paletteTimer);
+        runPaletteSearch(e.target.value.trim());
+      }
+    });
+    $('paletteSearchBtn')?.addEventListener('click', () => {
+      clearTimeout(STATE.paletteTimer);
+      runPaletteSearch(($('paletteSearchInput')?.value || '').trim());
+    });
+    $('paletteDriveSelect')?.addEventListener('change', () => {
+      clearTimeout(STATE.paletteTimer);
+      runPaletteSearch(($('paletteSearchInput')?.value || '').trim());
     });
 
     // Cinema Media Detail Modal

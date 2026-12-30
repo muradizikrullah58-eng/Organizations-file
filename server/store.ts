@@ -1070,6 +1070,8 @@ export class ArchiveStore {
       const epSet = new Set(itemFiles.filter((f) => f.parsed_episode !== null).map((f) => `${f.parsed_season ?? 1}-${f.parsed_episode}`));
       const chSet = new Set(itemFiles.filter((f) => f.parsed_chapter !== null).map((f) => f.parsed_chapter));
 
+      const hasPoster = Boolean(item.poster_path || this.getPosterBlob(item.id) || this.posterUrls.get(item.id));
+
       ranked.push({
         id: item.id,
         canonical_key: item.canonical_key,
@@ -1078,6 +1080,7 @@ export class ArchiveStore {
         year: item.year,
         media_type: item.media_type,
         poster_path: item.poster_path,
+        poster_api_url: hasPoster ? `/api/media/${item.id}/poster-image` : null,
         file_count: itemFiles.length,
         episode_count: epSet.size || chSet.size,
         seasons: item.seasons,
@@ -1396,6 +1399,7 @@ export class ArchiveStore {
       media_type: string;
       year: number | null;
       poster_path: string | null;
+      poster_api_url: string | null;
       file_count: number;
       size_bytes: number;
       missing_count: number;
@@ -1438,6 +1442,7 @@ export class ArchiveStore {
           ? `${missingCh} فصل`
           : '';
 
+      const hasPoster = Boolean(m.poster_path || this.getPosterBlob(m.id) || this.posterUrls.get(m.id));
       items.push({
         id: m.id,
         title_en: m.title_en,
@@ -1445,6 +1450,7 @@ export class ArchiveStore {
         media_type: m.media_type,
         year: m.year,
         poster_path: m.poster_path,
+        poster_api_url: hasPoster ? `/api/media/${m.id}/poster-image` : null,
         file_count: mDriveFiles.length,
         size_bytes: sizeBytes,
         missing_count: missingTotal,
