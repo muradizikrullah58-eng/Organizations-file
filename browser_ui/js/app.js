@@ -17,6 +17,12 @@
     pollTimer: null,
     previewObjectUrl: null,
     paletteTimer: null,
+    paletteSeq: 0,
+    paletteAbort: null,
+    paletteOnlineAbort: null,
+    archiveSeq: 0,
+    archiveAbort: null,
+    archiveOnlineAbort: null,
     archiveLayout: localStorage.getItem('smam_archive_layout') || 'wall',
     prevNums: {},
     activeDriveSlug: '',
@@ -830,7 +836,7 @@
       <button type="button" class="poster-card" data-media-id="${item.id}">
         <div class="poster-frame">
           ${imgUrl
-            ? `<img src="${esc(imgUrl)}" alt="${esc(title)}" loading="lazy" onerror="this.parentElement.insertAdjacentHTML('afterbegin', this.dataset.fallback); this.remove();" data-fallback="${esc(buildGeneratedCoverHtml(item))}" />`
+            ? `<img src="${esc(imgUrl)}" alt="${esc(title)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentElement.insertAdjacentHTML('afterbegin', this.dataset.fallback); this.remove();" data-fallback="${esc(buildGeneratedCoverHtml(item))}" />`
             : buildGeneratedCoverHtml(item)
           }
           <div class="poster-hover-overlay">
@@ -953,7 +959,7 @@
           <div class="cinema-ambient-bg" style="${ambientStyle}"></div>
           <div class="cinema-ambient-scrim"></div>
           <div class="cinema-poster-slot">
-            ${imgUrl ? `<img src="${esc(imgUrl)}" alt="${esc(m.title_en || m.title_fa || '')}" />` : buildGeneratedCoverHtml(m)}
+            ${imgUrl ? `<img src="${esc(imgUrl)}" alt="${esc(m.title_en || m.title_fa || '')}" referrerpolicy="no-referrer" onerror="this.parentElement.innerHTML=this.dataset.fallback;" data-fallback="${esc(buildGeneratedCoverHtml(m))}" />` : buildGeneratedCoverHtml(m)}
           </div>
           <div class="cinema-hero-info">
             <div class="btn-row">
@@ -1031,10 +1037,10 @@
           }
           box.innerHTML = `
             <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:10px;">
-              ${list.slice(0, 6).map((c) => `
+              ${list.slice(0, 8).map((c) => `
                 <div style="border:1px solid var(--border);border-radius:10px;padding:6px;display:flex;flex-direction:column;gap:6px;">
-                  <img src="${esc(c.poster_url)}" alt="${esc(c.title)}" style="width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:6px;" />
-                  <div class="drive-card-meta" style="font-size:11.5px;">${esc(c.source || '')}</div>
+                  <img src="${esc(c.proxy_poster_url || c.poster_url)}" alt="${esc(c.title)}" referrerpolicy="no-referrer" style="width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:6px;background:var(--bg-surface-soft);" />
+                  <div class="drive-card-meta" style="font-size:11.5px;display:flex;justify-content:space-between;gap:4px;"><span>${esc(c.provider || c.source || '')}</span><span>${esc(c.year || '')}</span></div>
                   <button type="button" class="btn btn-primary btn-sm" data-cache-url="${esc(c.poster_url)}">${tr('ذخیره آفلاین', 'Cache Offline')}</button>
                 </div>
               `).join('')}
@@ -1177,7 +1183,7 @@
                   <td style="width:60px;">
                     <div class="palette-thumb" style="width:36px;height:52px;">
                       ${imgUrl
-                        ? `<img src="${esc(imgUrl)}" alt="${esc(title)}" loading="lazy" onerror="this.parentElement.innerHTML=this.dataset.fallback;" data-fallback="${esc(buildPaletteThumbFallback(m))}" />`
+                        ? `<img src="${esc(imgUrl)}" alt="${esc(title)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentElement.innerHTML=this.dataset.fallback;" data-fallback="${esc(buildPaletteThumbFallback(m))}" />`
                         : buildPaletteThumbFallback(m)}
                     </div>
                   </td>
@@ -1198,6 +1204,91 @@
     `;
   }
 
+  function renderOnlinePosterCard(item, idx) {
+    const title = item.title_fa && item.title_en && item.title_fa !== item.title_en
+      ? `${item.title_en} — ${item.title_fa}`
+      : (item.title_en || item.title_fa || tr('بدون نام', 'Untitled'));
+    const imgUrl = item.proxy_poster_url || item.poster_url || '';
+    const metaParts = [mediaTypeLabel(item.media_type)];
+    if (item.year) metaParts.push(String(item.year));
+    if (item.provider) metaParts.push(item.provider);
+    return `
+      <button type="button" class="poster-card" data-online-idx="${idx}">
+        <div class="poster-frame">
+          ${imgUrl
+            ? `<img src="${esc(imgUrl)}" alt="${esc(title)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentElement.insertAdjacentHTML('afterbegin', this.dataset.fallback); this.remove();" data-fallback="${esc(buildGeneratedCoverHtml(item))}" />`
+            : buildGeneratedCoverHtml(item)
+          }
+          <div class="poster-hover-overlay">
+            <div class="poster-overlay-row">
+              <span class="overlay-chip is-online">${esc(item.provider || tr('آنلاین', 'Online'))}</span>
+              ${item.year ? `<span class="overlay-chip tabular">${esc(item.year)}</span>` : ''}
+            </div>
+          </div>
+        </div>
+        <div class="poster-body">
+          <div class="poster-title">${esc(title)}</div>
+          <div class="poster-meta">${esc(metaParts.join(' · '))}</div>
+        </div>
+      </button>
+    `;
+  }
+
+  function openOnlineDetail(item) {
+    if (!item) return;
+    const title = item.title_en || item.title_fa || tr('بدون نام', 'Untitled');
+    const imgUrl = item.proxy_poster_url || item.poster_url || '';
+    const coverGrad = getCoverGradient(item);
+    const ambientStyle = imgUrl
+      ? `background-image:url('${esc(imgUrl)}');`
+      : `background:${coverGrad};`;
+    const folderName = item.standard_folder_name || title;
+    const safeExtUrl = /^https?:\/\//i.test(item.external_url || '') ? item.external_url : '';
+
+    $('cinemaDetailContent').innerHTML = `
+      <div class="cinema-hero-banner">
+        <div class="cinema-ambient-bg" style="${ambientStyle}"></div>
+        <div class="cinema-ambient-scrim"></div>
+        <div class="cinema-poster-slot">
+          ${imgUrl ? `<img src="${esc(imgUrl)}" alt="${esc(title)}" referrerpolicy="no-referrer" onerror="this.parentElement.innerHTML=this.dataset.fallback;" data-fallback="${esc(buildGeneratedCoverHtml(item))}" />` : buildGeneratedCoverHtml(item)}
+        </div>
+        <div class="cinema-hero-info">
+          <div class="btn-row">
+            <span class="hero-pill">${esc(item.provider || tr('آنلاین', 'Online'))}</span>
+            <span class="hero-pill">${esc(mediaTypeLabel(item.media_type))}</span>
+            ${item.year ? `<span class="hero-pill ltr-iso">${esc(item.year)}</span>` : ''}
+          </div>
+          <h2 class="cinema-hero-title">${esc(title)}</h2>
+          ${item.title_fa && item.title_fa !== title ? `<div class="cinema-hero-sub">${esc(item.title_fa)}</div>` : ''}
+          ${item.title_romaji ? `<div class="cinema-hero-sub ltr-iso">${esc(item.title_romaji)}</div>` : ''}
+          <div style="color:#B8C0D9;font-size:12px;">${tr('نام پوشه استاندارد:', 'Standard folder:')} <span class="mono-path ltr-iso" style="color:#E2E8F0;unicode-bidi:isolate;">${esc(folderName)}</span></div>
+          <div class="btn-row" style="margin-top:4px;">
+            <button type="button" class="btn btn-hero-white btn-sm" id="onlineCopyFolderBtn">${tr('کپی نام پوشه', 'Copy Folder Name')}</button>
+            ${safeExtUrl ? `<a class="btn btn-hero-ghost btn-sm" href="${esc(safeExtUrl)}" target="_blank" rel="noopener noreferrer">${tr('مشاهده در منبع', 'Open Source')}</a>` : ''}
+          </div>
+        </div>
+      </div>
+      <div class="cinema-detail-scroll">
+        <div>
+          <h3 style="font-size:15px;font-weight:800;margin-bottom:8px;">${tr('معرفی اثر (آنلاین)', 'Overview (Online)')}</h3>
+          <p style="font-size:13.5px;line-height:1.75;color:var(--text-secondary);">${esc(item.overview || tr('توضیحاتی از منبع آنلاین دریافت نشد.', 'No synopsis available from this source.'))}</p>
+        </div>
+        <div class="notice">${tr('این اثر از اینترنت دریافت شده و هنوز در درایوهای اسکن‌شدهٔ شما پیدا نشد.', 'Fetched live from the internet — not yet found on your scanned local drives.')}</div>
+      </div>
+    `;
+    $('cinemaDetailBackdrop')?.classList.add('open');
+    $('onlineCopyFolderBtn')?.addEventListener('click', () => {
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(folderName).then(
+          () => toast(tr('نام پوشه کپی شد.', 'Folder name copied.'), 'ok'),
+          () => toast(folderName, 'ok'),
+        );
+      } else {
+        toast(folderName, 'ok');
+      }
+    });
+  }
+
   async function runArchiveSearch() {
     const grid = $('archivePosterGrid');
     const q = $('archiveSearchInput')?.value.trim() || '';
@@ -1206,6 +1297,12 @@
     const missingOnly = Boolean($('archiveMissingOnly')?.checked);
     const dupesOnly = Boolean($('archiveDupesOnly')?.checked);
     const airingOnly = Boolean($('archiveAiringOnly')?.checked);
+
+    const seq = ++STATE.archiveSeq;
+    if (STATE.archiveAbort) STATE.archiveAbort.abort();
+    if (STATE.archiveOnlineAbort) STATE.archiveOnlineAbort.abort();
+    const localAbort = new AbortController();
+    STATE.archiveAbort = localAbort;
 
     grid.className = STATE.archiveLayout === 'list' ? '' : 'poster-grid';
     if (STATE.archiveLayout === 'wall') grid.innerHTML = renderSkeletonCards(8);
@@ -1219,19 +1316,88 @@
 
       let items = [];
       if (q) {
-        const res = await api(`/api/search?${qs.toString()}`);
-        items = res.results || [];
+        const res = await fetch(`/api/search?${qs.toString()}`, { signal: localAbort.signal });
+        if (!res.ok) throw new Error('خطا در جست‌وجوی محلی');
+        const data = await res.json();
+        items = data.results || [];
       } else {
-        const res = await api(`/api/media?limit=200${mediaType ? `&media_type=${encodeURIComponent(mediaType)}` : ''}`);
-        items = res.items || [];
+        const res = await fetch(`/api/media?limit=200${mediaType ? `&media_type=${encodeURIComponent(mediaType)}` : ''}`, { signal: localAbort.signal });
+        if (!res.ok) throw new Error('خطا در خواندن کتابخانه');
+        const data = await res.json();
+        items = data.items || [];
         if (driveId) items = items.filter((m) => String(m.primary_drive_id) === driveId);
       }
+
+      if (seq !== STATE.archiveSeq) return;
 
       if (missingOnly) items = items.filter((m) => m.completeness_status === 'incomplete');
       if (dupesOnly) items = items.filter((m) => m.has_duplicates);
       if (airingOnly) {
         const airingIds = new Set(STATE.drives.filter((d) => d.is_airing).map((d) => d.id));
         items = items.filter((m) => airingIds.has(m.primary_drive_id));
+      }
+
+      const localHtml = items.length
+        ? (STATE.archiveLayout === 'list' ? renderArchiveListView(items) : items.map(renderPosterCard).join(''))
+        : '';
+
+      if (q && q.length >= 2) {
+        grid.className = '';
+        grid.innerHTML = `
+          ${localHtml
+            ? `<div class="${STATE.archiveLayout === 'list' ? '' : 'poster-grid'}">${localHtml}</div>`
+            : `<div class="notice" id="archiveLocalNotice" style="margin-bottom:16px;">${tr('در درایوهای اسکن‌شده پیدا نشد — در حال جست‌وجوی خودکار در اینترنت...', 'Not found on scanned drives — searching the internet automatically...')}</div>`
+          }
+          <div id="archiveOnlineSection" style="margin-top:20px;">
+            <div class="online-section-head">
+              <strong>${tr('نتایج آنلاین از اینترنت', 'Online Results')}</strong>
+              <span class="meta-line" id="archiveOnlineStatus">${tr('در حال اتصال خودکار به منابع آنلاین...', 'Connecting to online databases...')}</span>
+            </div>
+            <div class="poster-grid" id="archiveOnlineGrid">${renderSkeletonCards(5)}</div>
+          </div>
+        `;
+        grid.querySelectorAll('[data-media-id]').forEach((el) => {
+          el.addEventListener('click', () => openMediaDetail(Number(el.getAttribute('data-media-id'))));
+        });
+
+        const onlineAbort = new AbortController();
+        STATE.archiveOnlineAbort = onlineAbort;
+        fetch(`/api/search/online?q=${encodeURIComponent(q)}${mediaType ? `&media_type=${encodeURIComponent(mediaType)}` : ''}&limit=10`, { signal: onlineAbort.signal })
+          .then((r) => r.json())
+          .then((onlineRes) => {
+            if (seq !== STATE.archiveSeq) return;
+            const oGrid = $('archiveOnlineGrid');
+            const oStatus = $('archiveOnlineStatus');
+            const localNotice = $('archiveLocalNotice');
+            if (!oGrid) return;
+            const onlineItems = onlineRes.results || [];
+            if (localNotice) {
+              localNotice.textContent = onlineItems.length
+                ? tr('در درایوهای اسکن‌شده پیدا نشد؛ نتایج واقعی به‌صورت خودکار از اینترنت دریافت شد.', 'Not found on scanned drives — showing live online results.')
+                : tr('این اثر در درایوهای اسکن‌شده و منابع آنلاین پیدا نشد.', 'Not found on scanned drives or online sources.');
+            }
+            if (oStatus) {
+              oStatus.textContent = onlineRes.translated_from_fa
+                ? `${onlineItems.length} ${tr('نتیجه', 'results')} (${onlineRes.resolved_query}) · ${onlineRes.elapsed_ms || 0}ms`
+                : onlineRes.offline
+                  ? tr('اینترنت در دسترس نیست', 'Offline')
+                  : `${onlineItems.length} ${tr('نتیجه', 'results')} · ${onlineRes.elapsed_ms || 0}ms`;
+            }
+            if (!onlineItems.length) {
+              oGrid.innerHTML = `<div class="empty-state">${esc(onlineRes.message || tr('نتیجهٔ آنلاینی یافت نشد.', 'No online results found.'))}</div>`;
+              return;
+            }
+            oGrid.innerHTML = onlineItems.map((it, i) => renderOnlinePosterCard(it, i)).join('');
+            oGrid.querySelectorAll('[data-online-idx]').forEach((el) => {
+              el.addEventListener('click', () => openOnlineDetail(onlineItems[Number(el.getAttribute('data-online-idx'))]));
+            });
+          })
+          .catch(() => {
+            if (seq !== STATE.archiveSeq) return;
+            const oGrid = $('archiveOnlineGrid');
+            if (oGrid) oGrid.innerHTML = `<div class="notice warn">${tr('اتصال به اینترنت برقرار نشد.', 'Could not connect to online sources.')}</div>`;
+          });
+        return;
       }
 
       if (!items.length) {
@@ -1248,13 +1414,13 @@
         return;
       }
 
-      grid.innerHTML = STATE.archiveLayout === 'list'
-        ? renderArchiveListView(items)
-        : items.map(renderPosterCard).join('');
+      grid.innerHTML = localHtml;
       grid.querySelectorAll('[data-media-id]').forEach((el) => {
         el.addEventListener('click', () => openMediaDetail(Number(el.getAttribute('data-media-id'))));
       });
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (seq !== STATE.archiveSeq) return;
       grid.className = 'poster-grid';
       grid.innerHTML = `<div class="empty-state">${esc(err.message)}</div>`;
     }
@@ -1875,11 +2041,46 @@
     $('searchPaletteBackdrop')?.classList.remove('open');
   }
 
+  function renderPaletteOnlineRows(onlineItems) {
+    return onlineItems.map((m, idx) => {
+      const title = m.title_en || m.title_fa || tr('بدون نام', 'Untitled');
+      const fullTitle = m.title_fa && m.title_en && m.title_fa !== m.title_en
+        ? `${m.title_en} — ${m.title_fa}`
+        : (m.title_romaji ? `${title} (${m.title_romaji})` : title);
+      const imgUrl = m.proxy_poster_url || m.poster_url || '';
+      const metaParts = [m.provider || tr('آنلاین', 'Online'), mediaTypeLabel(m.media_type)];
+      if (m.year) metaParts.push(String(m.year));
+      return `
+        <button type="button" class="palette-item" data-palette-online="${idx}">
+          <div class="palette-item-main">
+            <div class="palette-thumb">
+              ${imgUrl
+                ? `<img src="${esc(imgUrl)}" alt="${esc(title)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentElement.innerHTML=this.dataset.fallback;" data-fallback="${esc(buildPaletteThumbFallback(m))}" />`
+                : buildPaletteThumbFallback(m)}
+            </div>
+            <div style="min-width:0;flex:1;">
+              <div class="palette-item-title">${esc(fullTitle)}</div>
+              <div class="palette-item-sub">${esc(metaParts.join(' · '))}</div>
+            </div>
+          </div>
+          <span class="status-badge badge-info">${esc(m.provider || tr('آنلاین', 'Online'))}</span>
+        </button>
+      `;
+    }).join('');
+  }
+
   async function runPaletteSearch(query) {
     const box = $('paletteResults');
     if (!box) return;
-    const ql = String(query || '').trim().toLowerCase();
+    const rawQ = String(query || '').trim();
+    const ql = rawQ.toLowerCase();
     const driveId = Number($('paletteDriveSelect')?.value || 0);
+
+    const seq = ++STATE.paletteSeq;
+    if (STATE.paletteAbort) STATE.paletteAbort.abort();
+    if (STATE.paletteOnlineAbort) STATE.paletteOnlineAbort.abort();
+    const localAbort = new AbortController();
+    STATE.paletteAbort = localAbort;
 
     const pages = [
       { view: 'dashboard', title: tr('داشبورد', 'Dashboard'), sub: tr('نمای کلی، فضا و آثار تازه', 'Overview, disk space & recent') },
@@ -1901,19 +2102,25 @@
 
     let mediaList = [];
     try {
-      const url = query
-        ? `/api/search?q=${encodeURIComponent(query)}${driveId > 0 ? `&drive_id=${driveId}` : ''}&limit=12`
+      const url = rawQ
+        ? `/api/search?q=${encodeURIComponent(rawQ)}${driveId > 0 ? `&drive_id=${driveId}` : ''}&limit=10`
         : `/api/posters/recent?drive_id=${driveId}&limit=8`;
-      const data = await api(url);
-      mediaList = data.results || data.items || [];
-    } catch {
+      const resp = await fetch(url, { signal: localAbort.signal });
+      if (resp.ok) {
+        const data = await resp.json();
+        mediaList = data.results || data.items || [];
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
       mediaList = [];
     }
+
+    if (seq !== STATE.paletteSeq) return;
 
     const sections = [];
     if (mediaList.length) {
       sections.push(`
-        <div class="palette-group-label">${tr('آثار آرشیو', 'WORKS')}</div>
+        <div class="palette-group-label">${tr('آثار آرشیو محلی', 'LOCAL ARCHIVE')}</div>
         ${mediaList.map((m) => {
           const title = m.title_en || m.title_fa || tr('بدون نام', 'Untitled');
           const fullTitle = m.title_fa && m.title_en ? `${m.title_en} — ${m.title_fa}` : title;
@@ -1932,7 +2139,7 @@
               <div class="palette-item-main">
                 <div class="palette-thumb">
                   ${imgUrl
-                    ? `<img src="${esc(imgUrl)}" alt="${esc(title)}" loading="lazy" onerror="this.parentElement.innerHTML=this.dataset.fallback;" data-fallback="${esc(buildPaletteThumbFallback(m))}" />`
+                    ? `<img src="${esc(imgUrl)}" alt="${esc(title)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentElement.innerHTML=this.dataset.fallback;" data-fallback="${esc(buildPaletteThumbFallback(m))}" />`
                     : buildPaletteThumbFallback(m)}
                 </div>
                 <div style="min-width:0;flex:1;">
@@ -1945,9 +2152,22 @@
           `;
         }).join('')}
       `);
-    } else if (query) {
-      sections.push(`<div class="palette-empty">${tr('اثری با این جست‌وجو در درایو انتخاب‌شده پیدا نشد.', 'No matching works found in the selected drive.')}</div>`);
     }
+
+    if (rawQ.length >= 2) {
+      sections.push(`
+        <div id="paletteOnlineSlot">
+          <div class="palette-group-label">${tr('نتایج آنلاین (اینترنت)', 'ONLINE RESULTS')}</div>
+          <div class="palette-online-loading">
+            <span class="mini-spinner" aria-hidden="true"></span>
+            <span>${tr('در حال اتصال خودکار به اینترنت و دریافت پوسترها...', 'Searching online databases & posters automatically...')}</span>
+          </div>
+        </div>
+      `);
+    } else if (rawQ && !mediaList.length) {
+      sections.push(`<div class="palette-empty">${tr('حداقل ۲ حرف برای جست‌وجوی آنلاین وارد کنید.', 'Type at least 2 characters for automatic online search.')}</div>`);
+    }
+
     if (pages.length) {
       sections.push(`
         <div class="palette-group-label">${tr('صفحه‌ها', 'PAGES')}</div>
@@ -2010,6 +2230,51 @@
         }
       });
     });
+
+    // Automatically query the internet in parallel for ANY search >= 2 chars
+    if (rawQ.length >= 2) {
+      const onlineAbort = new AbortController();
+      STATE.paletteOnlineAbort = onlineAbort;
+      fetch(`/api/search/online?q=${encodeURIComponent(rawQ)}&limit=8`, { signal: onlineAbort.signal })
+        .then((r) => r.json())
+        .then((onlineRes) => {
+          if (seq !== STATE.paletteSeq) return;
+          const slot = $('paletteOnlineSlot');
+          if (!slot) return;
+          const onlineItems = onlineRes.results || [];
+          const labelSuffix = onlineRes.translated_from_fa && onlineRes.resolved_query
+            ? ` · ${esc(onlineRes.resolved_query)}`
+            : '';
+          if (!onlineItems.length) {
+            slot.innerHTML = `
+              <div class="palette-group-label">${tr('نتایج آنلاین (اینترنت)', 'ONLINE RESULTS')}</div>
+              <div class="palette-empty">${esc(onlineRes.message || tr('نتیجهٔ آنلاینی پیدا نشد.', 'No online results found.'))}</div>
+            `;
+            return;
+          }
+          slot.innerHTML = `
+            <div class="palette-group-label">${tr('نتایج آنلاین (اینترنت)', 'ONLINE RESULTS')}${labelSuffix} <span style="opacity:0.7;">(${onlineRes.elapsed_ms || 0}ms)</span></div>
+            ${renderPaletteOnlineRows(onlineItems)}
+          `;
+          slot.querySelectorAll('[data-palette-online]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              closeSearchPalette();
+              openOnlineDetail(onlineItems[Number(btn.getAttribute('data-palette-online'))]);
+            });
+          });
+        })
+        .catch((err) => {
+          if (err && err.name === 'AbortError') return;
+          if (seq !== STATE.paletteSeq) return;
+          const slot = $('paletteOnlineSlot');
+          if (slot) {
+            slot.innerHTML = `
+              <div class="palette-group-label">${tr('نتایج آنلاین (اینترنت)', 'ONLINE RESULTS')}</div>
+              <div class="palette-empty">${tr('اتصال به اینترنت برقرار نشد؛ فقط نتایج محلی نمایش داده شدند.', 'Could not connect to the internet; showing local results only.')}</div>
+            `;
+          }
+        });
+    }
   }
 
   // ===== EVENT WIRING =====
@@ -2055,7 +2320,7 @@
     $('paletteSearchInput')?.addEventListener('input', (e) => {
       clearTimeout(STATE.paletteTimer);
       const q = e.target.value.trim();
-      STATE.paletteTimer = setTimeout(() => runPaletteSearch(q), 180);
+      STATE.paletteTimer = setTimeout(() => runPaletteSearch(q), 120);
     });
     $('paletteSearchInput')?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
@@ -2948,7 +3213,7 @@
           <button type="button" class="poster-card" data-drive-media="${m.id}">
             <div class="poster-frame">
               ${imgUrl
-                ? `<img src="${esc(imgUrl)}" alt="${esc(title)}" loading="lazy" onerror="this.parentElement.insertAdjacentHTML('afterbegin', this.dataset.fallback); this.remove();" data-fallback="${esc(buildGeneratedCoverHtml(m))}" />`
+                ? `<img src="${esc(imgUrl)}" alt="${esc(title)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentElement.insertAdjacentHTML('afterbegin', this.dataset.fallback); this.remove();" data-fallback="${esc(buildGeneratedCoverHtml(m))}" />`
                 : buildGeneratedCoverHtml(m)}
               <div class="poster-hover-overlay">
                 <div class="poster-overlay-row">

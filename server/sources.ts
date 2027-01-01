@@ -100,7 +100,7 @@ async function queryWordPressSearch(baseUrl: string, query: string): Promise<Sou
   try {
     const resp = await fetch(searchUrl, {
       headers: { Accept: 'application/json', 'User-Agent': 'SmartMediaArchiveManager/2' },
-      signal: AbortSignal.timeout(4500),
+      signal: AbortSignal.timeout(2200),
     });
     if (!resp.ok) return null;
     const rows = (await resp.json()) as Array<{ title?: string; url?: string }>;
@@ -158,98 +158,33 @@ export async function lookupTitleAcrossSources(opts: {
     }
   }
 
-  // 2. valamoviez.org -> mymoviz.co -> custom sites in link_webs.txt
-  for (const src of ordered) {
-    if (src === 'telegram') continue;
-    const hit = await queryWordPressSearch(src, query);
-    if (hit) results.push(hit);
-    if (results.length >= 4) break;
-  }
-
-  // 3. AniList fallback for reliable year / official title / vertical poster
-  try {
-    const resp = await fetch('https://graphql.anilist.co', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({
-        query: `query ($search: String) { Page(page:1, perPage:3) { media(search:$search) { id title { english romaji } startDate { year } coverImage { large } siteUrl } } }`,
-        variables: { search: query },
-      }),
-      signal: AbortSignal.timeout(4500),
-    });
-    if (resp.ok) {
-      const json = (await resp.json()) as {
-        data?: {
-          Page?: {
-            media?: Array<{
-              title?: { english?: string; romaji?: string };
-              startDate?: { year?: number };
-              coverImage?: { large?: string };
-              siteUrl?: string;
-            }>;
-          };
-        };
-      };
-      const m = json.data?.Page?.media?.[0];
-      if (m) {
-        const en = m.title?.english || m.title?.romaji || query;
-        const yr = m.startDate?.year ?? null;
-        results.push({
-          source: 'anilist.co',
-          title_en: en,
-          title_fa: '',
-          year: yr,
-          url: m.siteUrl || '',
-          poster_url: m.coverImage?.large || '',
-          confidence: 80,
-          standard_folder_name: formatStandardFolderName(en, '', yr),
-        });
-      }
-    }
-  } catch {
-    // offline safe
-  }
-
-  // 4. Optional TMDB fallback when configured
+  // 2. Run valamoviez.org / mymoviz.co / custom sites in parallel with AniList/IMDb/TVMaze/Kitsu/TMDB
+  const wpSites = ordered.filter((src) => src !== 'telegram').slice(0, 4);
   const tmdbKey = (opts.tmdbApiKey || parseLinkWebsText(opts.linkWebsText).tmdbKey || '').trim();
-  if (tmdbKey) {
-    try {
-      const tmdbUrl = `https://api.themoviedb.org/3/search/multi?api_key=${encodeURIComponent(tmdbKey)}&query=${encodeURIComponent(query)}&language=fa-IR`;
-      const resp = await fetch(tmdbUrl, { signal: AbortSignal.timeout(4500) });
-      if (resp.ok) {
-        const json = (await resp.json()) as {
-          results?: Array<{
-            title?: string;
-            name?: string;
-            original_title?: string;
-            original_name?: string;
-            release_date?: string;
-            first_air_date?: string;
-            poster_path?: string;
-            id?: number;
-          }>;
-        };
-        const r = json.results?.[0];
-        if (r) {
-          const en = r.original_title || r.original_name || query;
-          const faCandidate = r.title || r.name || '';
-          const titleFa = /[\u0600-\u06FF]/.test(faCandidate) ? faCandidate : '';
-          const dateStr = r.release_date || r.first_air_date || '';
-          const year = dateStr.length >= 4 ? Number(dateStr.slice(0, 4)) : null;
-          results.push({
-            source: 'themoviedb.org',
-            title_en: en,
-            title_fa: titleFa,
-            year,
-            url: r.id ? `https://www.themoviedb.org/${r.id}` : 'https://www.themoviedb.org',
-            poster_url: r.poster_path ? `https://image.tmdb.org/t/p/w500${r.poster_path}` : '',
-            confidence: 85,
-            standard_folder_name: formatStandardFolderName(en, titleFa, year),
-          });
-        }
-      }
-    } catch {
-      // offline safe
+
+  const [wpSettled, catalogResp] = await Promise.all([
+    Promise.allSettled(wpSites.map((src) => queryWordPressSearch(src, query))),
+    import('./online.ts').then((mod) =>
+      mod.searchOnlineCatalog(query, { tmdbApiKey: tmdbKey, limit: 6 }),
+    ).catch(() => null),
+  ]);
+
+  for (const s of wpSettled) {
+    if (s.status === 'fulfilled' && s.value) results.push(s.value);
+  }
+
+  if (catalogResp && catalogResp.results.length) {
+    for (const r of catalogResp.results) {
+      results.push({
+        source: r.provider.toLowerCase(),
+        title_en: r.title_en,
+        title_fa: r.title_fa,
+        year: r.year,
+        url: r.external_url,
+        poster_url: r.poster_url,
+        confidence: r.confidence,
+        standard_folder_name: r.standard_folder_name,
+      });
     }
   }
 

@@ -11,6 +11,7 @@ import { checkLocalRequestOrigin } from './security';
 import { saveTelegramVault, loadTelegramVault, clearTelegramVault, getVaultEncryptionMode } from './vault';
 import { buildOrderedSources, isSafePublicHttpUrl, parseLinkWebsText } from './sources';
 import { findLocalPosterInFolder } from './posters';
+import { buildProxyPosterUrl, isPersianText } from './online';
 import { VideoJobManager, checkFfmpegStatus, renderPreviewFrame } from './ffmpeg';
 import {
   buildCleanDownloadsPlan,
@@ -1084,4 +1085,44 @@ test('Per-drive pages isolate data strictly, prevent duplicate adds, and preserv
     assert.equal(offlineD.drive.is_online, false, 'Disconnected drive must show offline');
     assert.equal(offlineD.drive.files_count, 2, 'Offline drive data must be preserved');
     assert.equal(offlineD.items.length, 1);
+  }));
+
+test('isPersianText and buildProxyPosterUrl handle Persian titles and block private URLs', () => {
+  assert.equal(isPersianText('سولو لولینگ'), true);
+  assert.equal(isPersianText('Solo Leveling'), false);
+  assert.equal(isPersianText('تلقین Inception'), true);
+
+  assert.equal(buildProxyPosterUrl('http://127.0.0.1:3000/secret.png'), '');
+  assert.equal(buildProxyPosterUrl('http://localhost/admin'), '');
+  assert.equal(buildProxyPosterUrl('javascript:alert(1)'), '');
+  assert.equal(
+    buildProxyPosterUrl('https://m.media-amazon.com/images/M/sample._V1_SX450.jpg'),
+    '/api/posters/proxy?url=https%3A%2F%2Fm.media-amazon.com%2Fimages%2FM%2Fsample._V1_SX450.jpg',
+  );
+});
+
+test('getPosterApiUrl returns auto=1 when missing and clears miss cache when poster is saved', () =>
+  withTempEnv(({ dataDir }) => {
+    const store = new ArchiveStore({ dataDir });
+    const driveDir = path.join(dataDir, 'media_drive');
+    fs.mkdirSync(path.join(driveDir, 'Inception'), { recursive: true });
+    store.upsertDriveFromSystem({ path: driveDir, label: 'M:' });
+    store.importPickedDrive({
+      folder_path: driveDir,
+      files: [{ name: 'Inception.2010.mkv', size_bytes: 500, relative_path: 'Inception/Inception.2010.mkv' }],
+    });
+
+    const item = store.mediaItems[0];
+    assert.ok(item, 'Media item should exist');
+    assert.equal(store.getPosterBlob(item.id), null, 'No poster initially');
+    assert.equal(store.getPosterApiUrl(item.id, true), `/api/media/${item.id}/poster-image?auto=1`);
+    assert.equal(store.getPosterApiUrl(item.id, false), null);
+
+    const searchHit = store.search('Inception');
+    assert.equal(searchHit.results.length, 1);
+    assert.equal(searchHit.results[0].poster_api_url, `/api/media/${item.id}/poster-image?auto=1`);
+
+    store.setPosterBlob(item.id, Buffer.from([137, 80, 78, 71]), 'image/png');
+    assert.equal(store.getPosterApiUrl(item.id, true), `/api/media/${item.id}/poster-image`);
+    assert.ok(store.getPosterBlob(item.id) !== null, 'Poster blob must be returned after clearing miss cache');
   }));

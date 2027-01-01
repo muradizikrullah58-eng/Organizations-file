@@ -343,6 +343,8 @@ export class ArchiveStore {
   };
   posterBlobs = new Map<number, PosterBlob>();
   posterUrls = new Map<number, string>();
+  private posterMissAt = new Map<number, number>();
+  private static readonly POSTER_MISS_TTL_MS = 60_000;
   customFolders: CustomFolderRecord[] = [];
   organizerHistory: OrganizerBatch[] = [];
 
@@ -584,6 +586,7 @@ export class ArchiveStore {
   setPosterBlob(mediaId: number, data: Buffer, mime: string): { fileName: string; fullPath: string; mimeType: string } {
     const saved = savePosterToDisk(this.dataDir, mediaId, data, mime);
     this.posterBlobs.set(mediaId, { data, mime: saved.mimeType });
+    this.posterMissAt.delete(mediaId);
     const item = this.mediaItems.find((m) => m.id === mediaId);
     if (item) {
       item.poster_path = `uploaded:${saved.fileName}`;
@@ -593,9 +596,32 @@ export class ArchiveStore {
     return saved;
   }
 
+  clearPosterMiss(mediaId: number): void {
+    this.posterMissAt.delete(mediaId);
+  }
+
+  getPosterApiUrl(mediaId: number, includeAuto = true): string | null {
+    const item = this.mediaItems.find((m) => m.id === mediaId);
+    const hasPoster = Boolean(
+      item?.poster_path ||
+      this.posterBlobs.has(mediaId) ||
+      this.posterUrls.has(mediaId) ||
+      this.getPosterBlob(mediaId),
+    );
+    if (hasPoster) return `/api/media/${mediaId}/poster-image`;
+    if (includeAuto && this.settings.online_lookup_enabled !== 'false') {
+      return `/api/media/${mediaId}/poster-image?auto=1`;
+    }
+    return null;
+  }
+
   getPosterBlob(mediaId: number): PosterBlob | null {
     const mem = this.posterBlobs.get(mediaId);
     if (mem) return mem;
+    const missAt = this.posterMissAt.get(mediaId);
+    if (missAt && Date.now() - missAt < ArchiveStore.POSTER_MISS_TTL_MS) {
+      return null;
+    }
     // Priority 1: Check local poster.jpg / cover.jpg inside the series folder first!
     const item = this.mediaItems.find((m) => m.id === mediaId);
     if (item && this.settings.poster_prefer_local !== 'false' && item.primary_folder_path) {
@@ -603,6 +629,7 @@ export class ArchiveStore {
       if (localFolderPoster) {
         const blob = { data: localFolderPoster.data, mime: localFolderPoster.mimeType };
         this.posterBlobs.set(mediaId, blob);
+        this.posterMissAt.delete(mediaId);
         return blob;
       }
     }
@@ -611,8 +638,10 @@ export class ArchiveStore {
     if (fromDisk) {
       const blob = { data: fromDisk.data, mime: fromDisk.mimeType };
       this.posterBlobs.set(mediaId, blob);
+      this.posterMissAt.delete(mediaId);
       return blob;
     }
+    this.posterMissAt.set(mediaId, Date.now());
     return null;
   }
 
@@ -970,16 +999,48 @@ export class ArchiveStore {
     const expandedTerms = this.expandQueryTerms(rawQ);
     const ranked: Array<Record<string, unknown>> = [];
 
+    // Pre-index files and aliases ONCE for O(F + A + M) instant search
+    const filesByMedia = new Map<number, typeof this.files>();
+    for (const f of this.files) {
+      if (opts.driveId != null && f.drive_id !== opts.driveId) continue;
+      let bucket = filesByMedia.get(f.media_item_id);
+      if (!bucket) {
+        bucket = [];
+        filesByMedia.set(f.media_item_id, bucket);
+      }
+      bucket.push(f);
+    }
+
+    const aliasesByMedia = new Map<number, string[]>();
+    const aliasesByGroup = new Map<string, string[]>();
+    for (const a of this.aliases) {
+      if (a.media_item_id != null) {
+        let mb = aliasesByMedia.get(a.media_item_id);
+        if (!mb) {
+          mb = [];
+          aliasesByMedia.set(a.media_item_id, mb);
+        }
+        mb.push(a.alias_text);
+      }
+      if (a.group_key) {
+        let gb = aliasesByGroup.get(a.group_key);
+        if (!gb) {
+          gb = [];
+          aliasesByGroup.set(a.group_key, gb);
+        }
+        gb.push(a.alias_text);
+      }
+    }
+
     for (const item of this.mediaItems) {
       if (opts.mediaType && item.media_type !== opts.mediaType) continue;
-      const itemFiles = this.files.filter(
-        (f) => f.media_item_id === item.id && (opts.driveId == null || f.drive_id === opts.driveId),
-      );
-      if (!itemFiles.length) continue;
+      const itemFiles = filesByMedia.get(item.id);
+      if (!itemFiles || !itemFiles.length) continue;
 
-      const aliasTexts = this.aliases
-        .filter((a) => a.media_item_id === item.id || a.group_key === item.canonical_key)
-        .map((a) => a.alias_text);
+      const aliasTexts = [
+        ...(aliasesByMedia.get(item.id) || []),
+        ...(aliasesByGroup.get(item.canonical_key) || []),
+      ];
 
       const candidates = [
         item.title_en,
@@ -1070,7 +1131,7 @@ export class ArchiveStore {
       const epSet = new Set(itemFiles.filter((f) => f.parsed_episode !== null).map((f) => `${f.parsed_season ?? 1}-${f.parsed_episode}`));
       const chSet = new Set(itemFiles.filter((f) => f.parsed_chapter !== null).map((f) => f.parsed_chapter));
 
-      const hasPoster = Boolean(item.poster_path || this.getPosterBlob(item.id) || this.posterUrls.get(item.id));
+      const posterApiUrl = this.getPosterApiUrl(item.id, true);
 
       ranked.push({
         id: item.id,
@@ -1080,7 +1141,7 @@ export class ArchiveStore {
         year: item.year,
         media_type: item.media_type,
         poster_path: item.poster_path,
-        poster_api_url: hasPoster ? `/api/media/${item.id}/poster-image` : null,
+        poster_api_url: posterApiUrl,
         file_count: itemFiles.length,
         episode_count: epSet.size || chSet.size,
         seasons: item.seasons,
@@ -1442,7 +1503,7 @@ export class ArchiveStore {
           ? `${missingCh} فصل`
           : '';
 
-      const hasPoster = Boolean(m.poster_path || this.getPosterBlob(m.id) || this.posterUrls.get(m.id));
+      const posterApiUrl = this.getPosterApiUrl(m.id, true);
       items.push({
         id: m.id,
         title_en: m.title_en,
@@ -1450,7 +1511,7 @@ export class ArchiveStore {
         media_type: m.media_type,
         year: m.year,
         poster_path: m.poster_path,
-        poster_api_url: hasPoster ? `/api/media/${m.id}/poster-image` : null,
+        poster_api_url: posterApiUrl,
         file_count: mDriveFiles.length,
         size_bytes: sizeBytes,
         missing_count: missingTotal,

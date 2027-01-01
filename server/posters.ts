@@ -1,15 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { scoreCandidate } from './metadata.ts';
+import { searchOnlineCatalog } from './online.ts';
 import { savePosterToDisk } from './persistence.ts';
 import { isSafePublicHttpUrl } from './sources.ts';
 
 export interface PosterCandidate {
   title: string;
   provider: string;
+  source: string;
   external_id: string;
   year: number | null;
   poster_url: string;
+  proxy_poster_url: string;
   overview: string;
   confidence: number;
 }
@@ -96,121 +98,61 @@ export async function searchPosterCandidates(
   titleEn: string,
   titleFa: string,
   mediaType = 'anime',
-  _year: number | null = null,
+  year: number | null = null,
+  tmdbApiKey = '',
 ): Promise<{ candidates: PosterCandidate[]; query: string; message: string }> {
   const query = (titleEn || titleFa || '').trim();
   if (!query) {
     return { candidates: [], query: '', message: 'نام اثر برای جست‌وجوی پوستر وارد نشده است.' };
   }
 
-  const candidates: PosterCandidate[] = [];
-  const isAnimeLike = ['anime', 'donghua', 'animation', 'cartoon'].includes(mediaType);
-  const isMangaLike = ['manhwa', 'manga', 'comics'].includes(mediaType);
+  const res = await searchOnlineCatalog(query, {
+    mediaType,
+    year,
+    tmdbApiKey,
+    limit: 10,
+  });
 
-  try {
-    if (isAnimeLike || isMangaLike) {
-      const gqlType = isMangaLike ? 'MANGA' : 'ANIME';
-      const resp = await fetch('https://graphql.anilist.co', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({
-          query: `
-            query ($search: String, $type: MediaType) {
-              Page(page: 1, perPage: 6) {
-                media(search: $search, type: $type) {
-                  id
-                  title { romaji english }
-                  startDate { year }
-                  coverImage { large medium }
-                  description(asHtml: false)
-                }
-              }
-            }
-          `,
-          variables: { search: query, type: gqlType },
-        }),
-        signal: AbortSignal.timeout(5000),
+  const candidates: PosterCandidate[] = res.results
+    .filter((r) => Boolean(r.poster_url))
+    .map((r) => ({
+      title: r.title_en,
+      provider: r.provider,
+      source: r.provider,
+      external_id: r.id,
+      year: r.year,
+      poster_url: r.poster_url,
+      proxy_poster_url: r.proxy_poster_url,
+      overview: r.overview,
+      confidence: r.confidence,
+    }));
+
+  if (!candidates.length && titleFa && titleEn && titleFa.trim() !== titleEn.trim()) {
+    const resFa = await searchOnlineCatalog(titleFa.trim(), { mediaType, year, tmdbApiKey, limit: 8 });
+    for (const r of resFa.results) {
+      if (!r.poster_url) continue;
+      candidates.push({
+        title: r.title_en,
+        provider: r.provider,
+        source: r.provider,
+        external_id: r.id,
+        year: r.year,
+        poster_url: r.poster_url,
+        proxy_poster_url: r.proxy_poster_url,
+        overview: r.overview,
+        confidence: r.confidence,
       });
-      if (resp.ok) {
-        const json = (await resp.json()) as {
-          data?: {
-            Page?: {
-              media?: Array<{
-                id: number;
-                title?: { romaji?: string; english?: string };
-                startDate?: { year?: number };
-                coverImage?: { large?: string; medium?: string };
-                description?: string;
-              }>;
-            };
-          };
-        };
-        for (const m of json.data?.Page?.media || []) {
-          const title = m.title?.english || m.title?.romaji || query;
-          const url = m.coverImage?.large || m.coverImage?.medium || '';
-          if (!url) continue;
-          candidates.push({
-            title,
-            provider: 'AniList',
-            external_id: String(m.id),
-            year: m.startDate?.year ?? null,
-            poster_url: url,
-            overview: (m.description || '').replace(/<[^>]+>/g, '').slice(0, 220),
-            confidence: Math.round(scoreCandidate(query, title)),
-          });
-        }
-      }
-    }
-  } catch {
-    // Gracefully fall back if outbound lookup is unavailable
-  }
-
-  if (candidates.length === 0 && (isAnimeLike || isMangaLike)) {
-    try {
-      const endpoint = isMangaLike ? 'manga' : 'anime';
-      const resp = await fetch(
-        `https://kitsu.io/api/edge/${endpoint}?filter[text]=${encodeURIComponent(query)}&page[limit]=6`,
-        { signal: AbortSignal.timeout(5000) },
-      );
-      if (resp.ok) {
-        const json = (await resp.json()) as {
-          data?: Array<{
-            id: string;
-            attributes?: {
-              canonicalTitle?: string;
-              startDate?: string;
-              synopsis?: string;
-              posterImage?: { medium?: string; original?: string };
-            };
-          }>;
-        };
-        for (const item of json.data || []) {
-          const title = item.attributes?.canonicalTitle || query;
-          const url = item.attributes?.posterImage?.medium || item.attributes?.posterImage?.original || '';
-          if (!url) continue;
-          const yr = item.attributes?.startDate ? Number(item.attributes.startDate.slice(0, 4)) : null;
-          candidates.push({
-            title,
-            provider: 'Kitsu',
-            external_id: item.id,
-            year: yr || null,
-            poster_url: url,
-            overview: (item.attributes?.synopsis || '').slice(0, 220),
-            confidence: Math.round(scoreCandidate(query, title)),
-          });
-        }
-      }
-    } catch {
-      // ignore network error
     }
   }
 
   candidates.sort((a, b) => b.confidence - a.confidence);
   return {
     candidates,
-    query,
+    query: res.resolved_query || query,
     message: candidates.length
       ? `${candidates.length} پوستر پیشنهادی پیدا شد.`
-      : 'پوستری در جست‌وجوی آنلاین پیدا نشد. می‌توانید پوستر را دستی بارگذاری کنید.',
+      : res.offline
+        ? 'اتصال اینترنت در دسترس نیست. می‌توانید پوستر را دستی بارگذاری کنید.'
+        : 'پوستری در جست‌وجوی آنلاین پیدا نشد. می‌توانید پوستر را دستی بارگذاری کنید.',
   };
 }

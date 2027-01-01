@@ -1588,6 +1588,12 @@ html[dir="ltr"] .drive-card-title.ltr-iso { text-align: left; }
 .palette-item-title { font-size: 13.5px; font-weight: 700; color: var(--text-main); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .palette-item-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
 .palette-empty { padding: 24px 16px; text-align: center; color: var(--text-muted); font-size: 13px; }
+.palette-online-loading { display: flex; align-items: center; gap: 10px; padding: 12px 14px; font-size: 12.5px; color: var(--text-muted); }
+.mini-spinner { width: 15px; height: 15px; border-radius: 50%; border: 2px solid var(--border-strong); border-top-color: var(--accent-solid); animation: smamSpin 0.7s linear infinite; flex-shrink: 0; }
+@keyframes smamSpin { to { transform: rotate(360deg); } }
+.badge-info { background: rgba(79, 70, 229, 0.12); color: var(--accent-solid); border: 1px solid rgba(79, 70, 229, 0.22); }
+.overlay-chip.is-online { background: rgba(79, 70, 229, 0.9); color: #fff; }
+.online-section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-bottom: 10px; margin-bottom: 14px; border-bottom: 1px solid var(--border); font-size: 14.5px; }
 
 /* Toasts */
 .toast-container { position: fixed; bottom: 20px; inset-inline-end: 20px; z-index: 90; display: flex; flex-direction: column; gap: 8px; max-width: 360px; }

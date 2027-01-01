@@ -30,6 +30,11 @@ import {
   type VideoJobOptions,
 } from './server/ffmpeg.ts';
 import { downloadAndCachePoster, searchPosterCandidates } from './server/posters.ts';
+import {
+  fetchProxiedPosterImage,
+  findBestOnlinePosterUrl,
+  searchOnlineCatalog,
+} from './server/online.ts';
 import { lookupTitleAcrossSources } from './server/sources.ts';
 import { TelegramBridge } from './server/telegram_bridge.ts';
 import {
@@ -366,6 +371,47 @@ app.get('/api/search', (req: Request, res: Response) => {
   res.json(store.search(q, { mediaType, driveId, limit }));
 });
 
+// --- Automatic Online Catalog Search (IMDb, AniList, TVMaze, Kitsu, Wikipedia FA->EN, optional TMDB) ---
+app.get('/api/search/online', async (req: Request, res: Response) => {
+  const q = String(req.query.q || '').trim();
+  const mediaType = String(req.query.media_type || '').trim();
+  const limit = req.query.limit ? Number(req.query.limit) : 10;
+  if (store.settings.online_lookup_enabled === 'false') {
+    res.json({
+      query: q,
+      resolved_query: q,
+      translated_from_fa: false,
+      results: [],
+      total: 0,
+      offline: false,
+      elapsed_ms: 0,
+      cached: false,
+      message: 'جست‌وجوی آنلاین در تنظیمات خاموش است.',
+    });
+    return;
+  }
+  try {
+    const out = await searchOnlineCatalog(q, {
+      mediaType,
+      limit,
+      tmdbApiKey: store.settings.tmdb_api_key || '',
+    });
+    res.json(out);
+  } catch (err) {
+    res.json({
+      query: q,
+      resolved_query: q,
+      translated_from_fa: false,
+      results: [],
+      total: 0,
+      offline: true,
+      elapsed_ms: 0,
+      cached: false,
+      message: (err as Error).message || 'خطا در اتصال به اینترنت.',
+    });
+  }
+});
+
 // --- Media Library ---
 app.get('/api/media', (req: Request, res: Response) => {
   const mediaType = String(req.query.media_type || '');
@@ -380,14 +426,11 @@ app.get('/api/media', (req: Request, res: Response) => {
 
   const enriched = items
     .slice(0, limit)
-    .map((m) => {
-      const hasPoster = Boolean(m.poster_path || store.getPosterBlob(m.id) || store.posterUrls.get(m.id));
-      return {
-        ...m,
-        poster_api_url: hasPoster ? `/api/media/${m.id}/poster-image` : null,
-        drive_label: store.drives.find((d) => d.id === m.primary_drive_id)?.label || '',
-      };
-    });
+    .map((m) => ({
+      ...m,
+      poster_api_url: store.getPosterApiUrl(m.id, true),
+      drive_label: store.drives.find((d) => d.id === m.primary_drive_id)?.label || '',
+    }));
   res.json({ items: enriched, total: enriched.length });
 });
 
@@ -402,7 +445,14 @@ app.get('/api/media/:mediaId', (req: Request, res: Response) => {
     .filter((f) => f.media_item_id === id)
     .sort((a, b) => (a.parsed_season ?? 1) - (b.parsed_season ?? 1) || (a.parsed_episode ?? 0) - (b.parsed_episode ?? 0) || (a.parsed_chapter ?? 0) - (b.parsed_chapter ?? 0));
   const aliases = store.aliases.filter((a) => a.media_item_id === id || a.group_key === item.canonical_key);
-  res.json({ item, files, aliases });
+  res.json({
+    item: {
+      ...item,
+      poster_api_url: store.getPosterApiUrl(id, true),
+    },
+    files,
+    aliases,
+  });
 });
 
 app.patch('/api/media/:mediaId', (req: Request, res: Response) => {
@@ -440,17 +490,130 @@ app.get('/api/media/:mediaId/episodes', (req: Request, res: Response) => {
   res.json(analyzeEpisodesForItem(item, files));
 });
 
+const autoPosterInFlight = new Map<number, Promise<boolean>>();
+const autoPosterMissAt = new Map<number, number>();
+const AUTO_POSTER_MISS_TTL_MS = 5 * 60 * 1000;
+
+async function ensureAutoFetchedPoster(id: number): Promise<boolean> {
+  const item = store.mediaItems.find((m) => m.id === id);
+  if (!item) return false;
+  if (store.getPosterBlob(id)) return true;
+
+  const existingUrl = store.posterUrls.get(id);
+  if (existingUrl) {
+    try {
+      const saved = await downloadAndCachePoster(existingUrl, id, store.dataDir);
+      item.poster_path = `uploaded:${saved.fileName}`;
+      store.save();
+      return Boolean(store.getPosterBlob(id));
+    } catch {
+      return false;
+    }
+  }
+
+  if (store.settings.online_lookup_enabled === 'false') return false;
+  const missAt = autoPosterMissAt.get(id);
+  if (missAt && Date.now() - missAt < AUTO_POSTER_MISS_TTL_MS) return false;
+
+  const pending = autoPosterInFlight.get(id);
+  if (pending) return pending;
+
+  const task = (async () => {
+    try {
+      const best = await findBestOnlinePosterUrl(
+        item.title_en,
+        item.title_fa,
+        item.media_type,
+        item.year,
+        store.settings.tmdb_api_key || '',
+      );
+      if (!best?.posterUrl) {
+        autoPosterMissAt.set(id, Date.now());
+        return false;
+      }
+      const saved = await downloadAndCachePoster(best.posterUrl, id, store.dataDir);
+      item.poster_path = `uploaded:${saved.fileName}`;
+      store.posterUrls.set(id, best.posterUrl);
+      store.clearPosterMiss(id);
+      if (!item.year && best.year) item.year = best.year;
+      store.logActivity(
+        `پوستر «${item.title_en || item.title_fa}» به‌صورت خودکار از ${best.provider} دریافت و ذخیره شد.`,
+        'action',
+        'posters',
+      );
+      store.save();
+      // Force reload from disk on next getPosterBlob()
+      autoPosterMissAt.delete(id);
+      return true;
+    } catch {
+      autoPosterMissAt.set(id, Date.now());
+      return false;
+    }
+  })();
+
+  autoPosterInFlight.set(id, task);
+  try {
+    return await task;
+  } finally {
+    autoPosterInFlight.delete(id);
+  }
+}
+
+app.get('/api/posters/proxy', async (req: Request, res: Response) => {
+  const rawUrl = String(req.query.url || '').trim();
+  if (!rawUrl) {
+    res.status(400).end();
+    return;
+  }
+  try {
+    const img = await fetchProxiedPosterImage(rawUrl);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.type(img.mimeType).send(img.data);
+  } catch {
+    res.status(404).end();
+  }
+});
+
 app.get('/api/media/:mediaId/poster-image', async (req: Request, res: Response) => {
   const id = Number(req.params.mediaId);
   const blob = store.getPosterBlob(id);
   if (blob) {
+    res.setHeader('Cache-Control', 'public, max-age=3600');
     res.type(blob.mime).send(blob.data);
     return;
   }
   const remoteUrl = store.posterUrls.get(id);
   if (remoteUrl) {
-    res.redirect(remoteUrl);
-    return;
+    try {
+      const img = await fetchProxiedPosterImage(remoteUrl);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.type(img.mimeType).send(img.data);
+      return;
+    } catch {
+      // Fall through to auto-fetch / 404
+    }
+  }
+  if (req.query.auto === '1' || store.settings.online_lookup_enabled !== 'false') {
+    const fetched = await ensureAutoFetchedPoster(id);
+    if (fetched) {
+      const cachedBlob = store.getPosterBlob(id);
+      if (cachedBlob) {
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        res.type(cachedBlob.mime).send(cachedBlob.data);
+        return;
+      }
+      const fetchedUrl = store.posterUrls.get(id);
+      if (fetchedUrl) {
+        try {
+          const img = await fetchProxiedPosterImage(fetchedUrl);
+          res.setHeader('Cache-Control', 'public, max-age=3600');
+          res.type(img.mimeType).send(img.data);
+          return;
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
   res.status(404).json({ detail: 'پوستر ثبت نشده است.' });
 });
@@ -517,6 +680,7 @@ app.post('/api/posters/search', async (req: Request, res: Response) => {
     String(req.body?.title_fa || ''),
     String(req.body?.media_type || 'anime'),
     req.body?.year ? Number(req.body.year) : null,
+    store.settings.tmdb_api_key || '',
   );
   res.json(result);
 });
@@ -530,6 +694,7 @@ app.post('/api/posters/attach', (req: Request, res: Response) => {
     return;
   }
   store.posterUrls.set(id, posterUrl);
+  store.clearPosterMiss(id);
   item.poster_path = posterUrl;
   store.logActivity(`پوستر برای «${item.title_en || item.title_fa}» متصل شد.`, 'action', 'posters');
   store.save();
@@ -1007,7 +1172,6 @@ app.get('/api/posters/recent', (req: Request, res: Response) => {
       const relevantFiles = driveId > 0
         ? store.files.filter((f) => f.media_item_id === m.id && f.drive_id === driveId)
         : store.files.filter((f) => f.media_item_id === m.id);
-      const hasPoster = Boolean(store.getPosterBlob(m.id) || store.posterUrls.get(m.id));
       return {
         id: m.id,
         title_en: m.title_en,
@@ -1018,7 +1182,7 @@ app.get('/api/posters/recent', (req: Request, res: Response) => {
         completeness_status: m.completeness_status,
         has_duplicates: m.has_duplicates,
         primary_folder_path: m.primary_folder_path,
-        poster_api_url: hasPoster ? `/api/media/${m.id}/poster-image` : null,
+        poster_api_url: store.getPosterApiUrl(m.id, true),
       };
     });
   res.json({ items, total: items.length });
@@ -1040,6 +1204,7 @@ app.post('/api/posters/cache/:mediaId', async (req: Request, res: Response) => {
     const saved = await downloadAndCachePoster(posterUrl, id, store.dataDir);
     item.poster_path = `uploaded:${saved.fileName}`;
     store.posterUrls.set(id, posterUrl);
+    store.clearPosterMiss(id);
     store.logActivity(`پوستر «${item.title_en || item.title_fa}» به‌صورت آفلاین ذخیره شد.`, 'action', 'posters');
     store.save();
     res.json({ ok: true, poster_url: `/api/media/${id}/poster-image`, size_bytes: saved.sizeBytes });
